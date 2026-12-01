@@ -111,6 +111,18 @@ def regen_limit(c, omega, speed):
     return t
 
 
+def fade(c, speed):
+    """The regen fade's factor at road `speed` (m/s): 0 at or below `regen_fade_low`, 1 at or
+    above `regen_fade_high`, linear between (regen_limit's)."""
+    v = abs(speed)
+    lo, hi = c.regen_fade_low, c.regen_fade_high
+    if v <= lo:
+        return 0.0
+    if v < hi:
+        return (v - lo) / (hi - lo)
+    return 1.0
+
+
 def axle_load_share(c, front_share, accel):
     """The share of the car's weight on the axle(s) a drive of `front_share` (the front
     axle's share of the motor's torque) turns, at the longitudinal acceleration `accel` (m/s^2,
@@ -292,7 +304,16 @@ class EvPowertrain(Powertrain):
                 if regen_force > own and self.rsc.factor < 1.0:
                     regen_force = own + (regen_force - own) * self.rsc.factor
                 request = -regen_force * r / ratio
-                friction = self.split_friction(brake, regen_force, decel)
+                # The friction brakes lead the fade (regen_blend_lead, scensim issue 222): they
+                # take regen as it will be one lead ahead at the deceleration asked, so their
+                # dead time and lag hand over as the motor's lag gives it up
+                split = regen_force
+                lead = c.regen_blend_lead
+                if lead > 0.0 and regen_force > 0.0:
+                    now = fade(c, speed)
+                    if now > 0.0:
+                        split = regen_force * fade(c, max(0.0, abs(speed) - decel * lead)) / now
+                friction = self.split_friction(brake, split, decel)
         # The motor: the inverter's torque lag, within the envelope at the present speed.
         limit = motor_limit(c, omega)
         self.motor_torque = lag(self.motor_torque, request, dt, c.motor_time_constant)

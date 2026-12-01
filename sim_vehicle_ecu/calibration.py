@@ -55,6 +55,10 @@ class Calibration:
     brake_distribution: str = "dynamic_axle_load"
     brake_dead_time: float = 0.08  # s, the hydraulics' dead time
     brake_time_constant: float = 0.06  # s, then a first-order pressure lag
+    # The friction brakes' lead over the regen fade (s; scensim issue 222): they take regen as
+    # it will be this long ahead, the hydraulics' lag less the motor's, so the two hand over at
+    # once; 0.0, none (the friction brakes take it over through their lag, behind the motor)
+    regen_blend_lead: float = 0.0
     # A releasing brake below this is released (actuators.BRAKE_FLOOR says why). A road car's
     # 50 N m is far more than a small car's whole braking: set it per car, in an ego config's
     # `ecu:` overrides (AutoSDV's 5 kg car A twin brakes with ~0.2 N m a wheel).
@@ -191,6 +195,7 @@ def spec_values(doc):
         brake_distribution=b.get("distribution", base.brake_distribution),
         brake_dead_time=b.get("dead_time", base.brake_dead_time),
         brake_time_constant=b.get("time_constant", base.brake_time_constant),
+        regen_blend_lead=(b.get("blending") or {}).get("lead", base.regen_blend_lead),
         steer_time_constant=st.get("time_constant", 0.0),
         steer_rate_limit=st.get("rate_limit", 0.0),
     )

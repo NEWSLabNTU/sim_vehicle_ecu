@@ -44,6 +44,7 @@ FIELDS = (
     "gear_ratio", "motor_peak_torque", "motor_peak_power", "motor_time_constant",
     "regen_max_torque", "regen_max_power", "regen_fade_low", "regen_fade_high",
     "max_brake_torque", "hold_brake_torque", "brake_dead_time", "brake_time_constant",
+    "regen_blend_lead",
     "brake_floor", "abs_enabled", "abs_slip_release", "abs_slip_reapply", "abs_release_rate",
     "abs_apply_rate", "abs_min_speed", "tc_enabled", "tc_slip_limit", "tc_slip_reapply",
     "tc_release_rate", "tc_apply_rate", "regen_slip_control", "regen_slip_release",
@@ -333,6 +334,14 @@ class EvBatch:
         t = xp.where(v < hi, t * ((v - lo) / p["fade_den"]), t)
         return xp.where(v <= lo, 0.0, t)
 
+    def _fade(self, speed):
+        """powertrain.fade over arrays."""
+        xp, p = self.xp, self.p
+        v = xp.abs(speed)
+        lo, hi = p["regen_fade_low"], p["regen_fade_high"]
+        f = xp.where(v < hi, (v - lo) / p["fade_den"], 1.0)
+        return xp.where(v <= lo, 0.0, f)
+
     def _clamp_front(self, front):
         xp = self.xp
         return _mn(xp, _mx(xp, front, 0.05), 0.95)
@@ -560,7 +569,13 @@ class EvBatch:
         cut = (regen_force > own) & (self.rsc_f < 1.0)
         regen_force = xp.where(cut, own + (regen_force - own) * self.rsc_f, regen_force)
         request_brake = -regen_force * r / ratio
-        split_f, split_r = self._split_friction(brake_force, regen_force, decel)
+        # the friction brakes lead the fade (powertrain.py's, scensim issue 222)
+        lead = p["regen_blend_lead"]
+        now = self._fade(v)
+        ahead = self._fade(_mx(xp, 0.0, xp.abs(v) - decel * lead))
+        leading = (lead > 0.0) & (regen_force > 0.0) & (now > 0.0)
+        split = xp.where(leading, regen_force * ahead / xp.where(leading, now, 1.0), regen_force)
+        split_f, split_r = self._split_friction(brake_force, split, decel)
         request = xp.where(idle, 0.0, xp.where(pushing, request_push, request_brake))
         hold_t = p["hold_brake_torque"]
         fric_f = xp.where(hold, hold_t, xp.where(braking, split_f, 0.0))
