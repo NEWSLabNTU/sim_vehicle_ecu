@@ -41,7 +41,9 @@ def slot_params(i, kind, rng):
          "steer_time_constant": [0.0, 0.05][i % 2],
          "steer_rate_limit": [0.0, 0.8, 0.0][i % 3],
          "tc_enabled": i % 11 != 10,
-         "abs_enabled": i % 13 != 12}
+         "abs_enabled": i % 13 != 12,
+         # the friction brakes' lead over the regen fade (scensim issue 222)
+         "regen_blend_lead": [0.0, 0.1, 0.04][i % 3]}
     if kind == "regen_ice":
         # ABS past the regen slip control's release (the Model 3's ABS releases first, at 0.2,
         # and its abs_event then takes regen away for the stop)
