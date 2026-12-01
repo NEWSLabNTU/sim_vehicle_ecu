@@ -3,7 +3,10 @@ brakes.blending.lead. Without it the friction brakes take over the faded regen t
 hydraulics' dead time and lag, later than the motor gives it up, and a stop through 3 to 1 m/s
 brakes less than asked; with the lead (the hydraulics' lag less the motor's) the two hand over
 at once. A lead of 0.0 is today's car to the last bit."""
+import gzip
+import json
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -44,6 +47,19 @@ def test_the_spec_key_is_the_lead():
 def test_no_lead_is_todays_car_to_the_last_bit(request_):
     assert S.fingerprint(S.stop(request_)) == TODAY[request_]
     assert S.fingerprint(S.stop(request_, Calibration(regen_blend_lead=0.0))) == TODAY[request_]
+
+
+@pytest.mark.parametrize("request_", S.REQUESTS)
+def test_no_lead_is_todays_car_on_any_python(request_):
+    # The fingerprint above holds on 3.10 only (its sums); this holds the lead 0.0 to today's
+    # stop, stored as numbers (data/blend_today.json.gz, written under 3.10 with the lead 0.0
+    # while the fingerprints held), within 1e-12 relative, on every Python.
+    data = json.loads(gzip.open(Path(__file__).parent / "data/blend_today.json.gz").read())
+    want = data["stops"][str(request_)]
+    got = [[v, a, *d, *b] for _, v, a, d, b in S.stop(request_, Calibration(regen_blend_lead=0.0))]
+    assert len(got) == len(want)
+    for g, w in zip(got, want):
+        assert g == pytest.approx(w, rel=1e-12, abs=1e-9)
 
 
 def test_without_the_lead_the_fade_brakes_short():
