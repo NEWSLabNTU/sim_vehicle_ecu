@@ -197,6 +197,13 @@ def test_a_unit_error_names_its_message(unit):
         c._check(status, "fmi2DoStep(t=0.0)")
 
 
+def test_cheap_enough_is_a_perf_test():
+    """Scensim issue 237: how fast code runs is not asserted in seconds in `just test`; with no
+    slower path in the process to compare with, the per-call budget is a perf test, which
+    `just test` leaves out and `just perf` runs on an idle host."""
+    assert "perf" in {m.name for m in getattr(test_it_is_cheap_enough, "pytestmark", [])}
+
+
 def test_it_is_cheap_enough(unit):
     c = car(unit)
     mean, worst = component.timing(c, VESC, STILL, 0.004, calls=2000)
