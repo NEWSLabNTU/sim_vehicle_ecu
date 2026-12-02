@@ -6,7 +6,12 @@ default:
 
 # The unit tests (no simulator, no ROS)
 test:
-    python3 -m pytest -q -p no:cacheprovider test
+    python3 -m pytest -q -p no:cacheprovider -m "not perf" test
+
+# The wall-clock speed checks `just test` leaves out (marked perf; scensim issue 237): run them
+# on an idle host
+perf:
+    python3 -m pytest -q -p no:cacheprovider -m perf test
 
 # The tests, then lint (pyflakes)
 check: test

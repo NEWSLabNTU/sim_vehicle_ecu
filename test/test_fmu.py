@@ -204,6 +204,7 @@ def test_cheap_enough_is_a_perf_test():
     assert "perf" in {m.name for m in getattr(test_it_is_cheap_enough, "pytestmark", [])}
 
 
+@pytest.mark.perf
 def test_it_is_cheap_enough(unit):
     c = car(unit)
     mean, worst = component.timing(c, VESC, STILL, 0.004, calls=2000)
