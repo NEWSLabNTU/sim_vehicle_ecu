@@ -33,6 +33,14 @@ and Control*, ch. 8 and 14). This one does it the textbook way:
   never below what the car is reaching. Under traction control alone only the drive's forward
   push counts (a deceleration then, a landing's or the brakes', holds the estimate), and the
   estimate stays at or under `est_mu_max` (issue 038 of scensim).
+- **Rough road** (scensim #25, doc-038 step 3): a wheel the module neither drives nor brakes
+  turns with the road under it, so its speed (its place on the car taken out) changes as the
+  acceleration sensor says. A wheel bouncing off the ground and back does not: the mean square
+  of the difference over `est_rough_tau` past `est_rough_accel`^2 makes the road rough, and the
+  friction estimate is held as it is until `est_rough_release` s after the last such reading (a
+  wheel flaring over a bump is not ice, nor a landing grip). Evaluated on the undriven wheels
+  while the module is not braking (ABS, ESC and the brakes act through braking; traction
+  control works only driven wheels); a car with every wheel driven, only while coasting.
 """
 import math
 from typing import NamedTuple
@@ -76,6 +84,10 @@ class Estimator:
         self.sideslip = 0.0
         self.friction = self.c.tire_friction
         self.at_limit = False
+        self.rough_ms = 0.0  # the free wheels' mean square difference, (m/s^2)^2
+        self.rough_hold = 0.0  # s the estimate stays frozen
+        self.rough = False
+        self.last_body = None  # each wheel's speed, its place taken out, last step
         self.out = Estimate(0.0, None, 0.0, self.friction)
 
     def step(self, sensors, dt, tire_angle, activity):
@@ -102,6 +114,7 @@ class Estimator:
             wheels.append(Wheel(w, (u - ground) / (abs(ground) + c.est_slip_offset)))
         wheels = tuple(wheels)
         self._sideslip(v, sensors, dt)
+        self._rough(body, sensors.accel_x, dt, activity)
         self._friction(v, sensors, dt, tire_angle, activity)
         self.out = Estimate(v, wheels, self.sideslip, self.friction)
         return self.out
@@ -156,12 +169,33 @@ class Estimator:
         tau = self.c.est_sideslip_washout
         self.sideslip += rate * dt - (self.sideslip * dt / tau if tau > 0 else 0.0)
 
+    def _rough(self, body, accel_x, dt, activity):
+        c = self.c
+        self.rough_hold = max(self.rough_hold - dt, 0.0)
+        free = [i for i, d in enumerate(self.driven) if not d]
+        if not free and not activity.driving:
+            free = [0, 1, 2, 3]  # every wheel driven: only coasting leaves them free
+        evaluable = bool(free) and not activity.braking
+        # a speed change counts only between two steps the module left the wheels alone
+        last, self.last_body = self.last_body, (body if evaluable else None)
+        if last is not None and evaluable and dt > 0:
+            e2 = 0.0
+            for i in free:
+                e = (body[i] - last[i]) / dt - accel_x
+                e2 = max(e2, e * e)
+            self.rough_ms += (e2 - self.rough_ms) * (dt / (c.est_rough_tau + dt))
+            if self.rough_ms > c.est_rough_accel * c.est_rough_accel:
+                self.rough_hold = c.est_rough_release
+        self.rough = self.rough_hold > 0.0
+
     def _friction(self, v, sensors, dt, tire_angle, activity):
         c = self.c
         reached = math.hypot(sensors.accel_x, sensors.accel_y) / G
         self.at_limit = (activity.abs_active or activity.tc_active
                          or abs(self.sideslip) > 0.5 * c.esc_sideslip_limit
                          or self._understeer(v, sensors.yaw_rate, tire_angle))
+        if self.rough:
+            return  # a rough road: the wheels say nothing of the road's grip (scensim #25)
         if self.at_limit:
             if activity.tc_active and not activity.abs_active:
                 # only the driven axle is at its limit: its share of the load carries `reached`.

@@ -246,12 +246,17 @@ def test_a_wheel_settling_from_a_wheelspin_is_the_scalar_cars():
             assert E._bits(act.brake) == E._bits(want.brake), spin
 
 
-@pytest.mark.parametrize("config", list(E.CONFIGS))
+@pytest.mark.parametrize("config", [c for c in E.CONFIGS if c != "front_open"])
 def test_a_smooth_road_is_never_rough(config):
-    """Scensim #25: on every scripted smooth-road stream (ABS and TC cycling included; not
-    "random", whose wheel speeds jump as no road makes them) the rough-road freeze changes
-    nothing: the friction estimate is the same, bit for bit, as with the detection off."""
-    smooth = [k for k in E.KINDS if k != "random"]
+    """Scensim #25: on the scripted streams whose wheels a car could have, the rough-road freeze
+    changes nothing: the friction estimate is the same, bit for bit, as with the detection off.
+    Left out, as no car's wheels (found by measurement, scored on #25 as a missed prediction):
+    "random" (wheel speeds jump at random), "abs" (after a reset it cycles the fronts at 0.55 v
+    while the module's brakes have not come on yet: a wheel cannot lock unbraked) and "turn"
+    (steered fronts rolling at v / R, ignoring the steering's geometry); and the front-drive
+    configuration, whose "tc" script spins the rears, undriven there. ABS cycling and real
+    turns are in the closed-loop set instead (rough_plant.py, test_estimator.py)."""
+    smooth = [k for k in E.KINDS if k not in ("random", "abs", "turn")]
     params, kinds, runs = E.make_runs(N, STEPS, seed=1, steer=True, kinds=smooth)
     on = E.scalar_cars(MODEL3, params, E.CONFIGS[config])
     off = E.scalar_cars(MODEL3, [{**p, "est_rough_accel": float("inf")} for p in params],

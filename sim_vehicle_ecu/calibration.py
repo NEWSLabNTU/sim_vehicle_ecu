@@ -131,6 +131,14 @@ class Calibration:
     est_mu_floor: float = 0.1
     est_mu_max: float = 1.2  # the most any road gives a road tire (dry asphalt), issue 038
     est_mu_recover_rate: float = 0.1  # 1/s, toward tire_friction away from the limit
+    # A rough road (scensim #25, doc-038 step 3): the free wheels' speed against the acceleration
+    # sensor, its mean square over est_rough_tau, past est_rough_accel^2 freezes the friction
+    # estimate until est_rough_release s after the last such reading. Provisional: 0.5 g sits
+    # between a smooth road's under 0.1 g and a hop's several g; to be re-derived from a tour
+    # recorded with the raw inputs. inf: no detection.
+    est_rough_accel: float = 0.5 * G  # m/s^2 RMS
+    est_rough_tau: float = 0.1  # s
+    est_rough_release: float = 1.0  # s
 
     @classmethod
     def from_dict(cls, values, overrides=None):

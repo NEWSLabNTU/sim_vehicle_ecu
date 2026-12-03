@@ -55,6 +55,7 @@ FIELDS = (
     "esc_sideslip_gain", "esc_max_brake_torque", "esc_motor_cut_rate", "esc_motor_restore_rate",
     "steer_time_constant", "steer_rate_limit", "est_slip_offset", "est_sideslip_washout",
     "est_mu_margin", "est_mu_floor", "est_mu_max", "est_mu_recover_rate",
+    "est_rough_accel", "est_rough_tau", "est_rough_release",
 )
 # xp.sin_cos is accurate for |x| <= 1.6 (review of 2026-11-23): the tire angle, clipped to
 # max_steer_angle, must stay within it
@@ -280,6 +281,9 @@ class EvBatch:
         self.since_spin = xp.full(n, xp.inf)
         self.abs_event = f()
         self.wind = [z(), z()]
+        # the rough road (estimator.Estimator._rough)
+        self.rough_ms, self.rough_hold = z(), z()
+        self.last_body, self.last_known = [z() for _ in range(4)], f()
 
     def reset_batch(self, mask):
         """Every controller and actuator of the slots in `mask` at rest (Ecu.reset)."""
@@ -480,6 +484,29 @@ class EvBatch:
         leak = xp.where(tau > 0, self.sideslip * dt / xp.where(tau > 0, tau, 1.0), 0.0)
         ss = xp.where(fast, self.sideslip + (rate * dt - leak), 0.0)
         self.sideslip = ss = xp.where(sv, ss, self.sideslip)
+        # _rough
+        hold = _mx(xp, self.rough_hold - dt, 0.0)
+        free_i = [i for i, dr in enumerate(self.driven) if not dr]
+        if free_i:
+            evaluable = ~a_braking
+        else:  # every wheel driven: only coasting leaves them free
+            free_i = [0, 1, 2, 3]
+            evaluable = ~a_braking & ~a_driving
+        use = self.last_known & evaluable & (dt > 0)
+        e2 = xp.zeros(n)
+        for i in free_i:
+            e = (body[i] - self.last_body[i]) / (dt if dt > 0 else 1.0) - ax
+            e2 = _mx(xp, e2, e * e)
+        ms = self.rough_ms + (e2 - self.rough_ms) * (dt / (p["est_rough_tau"] + dt))
+        ms = xp.where(use, ms, self.rough_ms)
+        hold = xp.where(use & (ms > p["est_rough_accel"] * p["est_rough_accel"]),
+                        p["est_rough_release"], hold)
+        self.rough_ms = xp.where(sv, ms, self.rough_ms)
+        self.rough_hold = xp.where(sv, hold, self.rough_hold)
+        for i in range(4):
+            self.last_body[i] = xp.where(sv & evaluable, body[i], self.last_body[i])
+        self.last_known = xp.where(sv, evaluable, self.last_known)
+        rough = self.rough_hold > 0.0
         # _friction
         reached = xpmod.hypot(xp, ax, ay) / self.g
         want = self._bicycle(v, tan_d)
@@ -498,8 +525,10 @@ class EvBatch:
         away = _mn(xp, p["tire_friction"], fr + p["est_mu_recover_rate"] * dt)
         away = _mx(xp, away, _mn(xp, reached, p["tire_friction"]))
         fr_new = xp.where(at_limit, xp.where(held, fr, at), away)
+        fr_new = xp.where(rough, fr, fr_new)  # a rough road: held as it is (scensim #25)
         mu = self.friction = xp.where(sv, fr_new, fr)
-        dbg.update(mu_limit=sv & at_limit & ~held, mu_held=sv & held, mu_recover=sv & ~at_limit,
+        dbg.update(mu_limit=sv & at_limit & ~held & ~rough, mu_held=sv & held & ~rough,
+                   mu_recover=sv & ~at_limit & ~rough, mu_rough=sv & rough,
                    mu_understeer=sv & understeer)
 
         # 4. the stability control (esc.Esc.step)
@@ -789,9 +818,10 @@ class EvBatch:
 _STATE = ("tire_angle", "has_last", "last_braking", "speed", "started", "sideslip", "friction",
           "motor_factor", "motor_torque", "tc_f", "rsc_f", "axle_mu", "axle_known",
           "mu_measured", "mu_known", "slip_event", "regen_capped", "regen_excess",
-          "spins_known", "last_slower", "slower_known", "since_spin", "abs_event")
+          "spins_known", "last_slower", "slower_known", "since_spin", "abs_event",
+          "rough_ms", "rough_hold", "last_known")
 # and its per-wheel and per-axle lists
-_LISTS = ("esc_brake", "pressure", "abs_f", "last_spins", "wind")
+_LISTS = ("esc_brake", "pressure", "abs_f", "last_spins", "wind", "last_body")
 
 
 def _calibrations(vehicle, params, n):
