@@ -233,7 +233,7 @@ the scalar car per slot alongside, and compares every actuation and the state be
 
 ```bash
 just test    # unit tests
-just check   # tests and pyflakes
+just check   # tests and ruff F (pyflakes)
 ```
 
 It is also a ROS package (`ament_python`, `package.xml` at the root), so a colcon workspace

@@ -2,7 +2,7 @@
 # required check, `CI`, never path-filtered (a check that never reports blocks forever); what it
 # runs depends on the event, as in scensim's own ci.yml.
 #
-#   pull_request   the PR lane (`pr`): pyflakes and the unit tests (`just check`), on the
+#   pull_request   the PR lane (`pr`): ruff F and the unit tests (`just check`), on the
 #                  Pythons of the ROS releases we support (Humble 3.10, Jazzy 3.12), with numpy
 #                  so the batch tests run; no ROS, no image: the package is the standard library
 #   merge_group    the queue lane (`queue`): `colcon build` and `colcon test` as a workspace
@@ -51,9 +51,10 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Tools
-        run: python -m pip install -q pytest pyflakes numpy
-      - name: pyflakes
-        run: python -m pyflakes sim_vehicle_ecu test
+        run: python -m pip install -q pytest numpy "ruff==0.16.10"
+      - name: ruff F
+        # pyflakes over every Python file here, at the ruff version scensim's CI image pins
+        run: ruff check --isolated --select F --output-format github .
       - name: Unit tests (not perf)
         run: |
           start=$(date +%s)
