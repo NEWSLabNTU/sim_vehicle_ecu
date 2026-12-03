@@ -13,6 +13,6 @@ test:
 perf:
     python3 -m pytest -q -p no:cacheprovider -m perf test
 
-# The tests, then lint (pyflakes)
+# The tests, then lint (ruff F: pyflakes over the repository)
 check: test
-    python3 -m pyflakes sim_vehicle_ecu test
+    ruff check --isolated --select F .
