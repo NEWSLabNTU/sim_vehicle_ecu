@@ -182,3 +182,98 @@ class FrictionTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RoughRoadTest(unittest.TestCase):
+    """Scensim #25 (doc-038 step 3): a rough road, seen as the free wheels' speed oscillating
+    against the acceleration sensor, freezes the friction estimate; a smooth road never does."""
+
+    def setUp(self):
+        self.c = Calibration()
+        self.e = Estimator(self.c, REAR)
+        self.t = 0.0
+
+    def step(self, front, rear, ax=0.2, activity=Activity(driving=True)):
+        est = self.e.step(sensors(self.c, (front, front, rear, rear), ax=ax), DT, 0.0, activity)
+        self.t += DT
+        return est
+
+    def cruise(self, seconds, v=14.0):
+        for _ in range(round(seconds / DT)):
+            self.step(v, v)
+
+    def hop(self, seconds, v=14.0, amplitude=0.5, hz=10.0, activity=None):
+        """The fronts bounce off the ground and back (their speed oscillating at `hz`) while
+        traction control works the spinning rears and the car hardly accelerates."""
+        activity = activity or Activity(driving=True, tc_active=True)
+        out = []
+        t0 = self.t
+        for _ in range(round(seconds / DT)):
+            front = v + amplitude * math.sin(2 * math.pi * hz * (self.t - t0 + DT))
+            out.append(self.step(front, v * 1.4, activity=activity))
+        return out
+
+    def test_a_hop_freezes_the_estimate(self):
+        self.cruise(1.0)
+        before = self.e.friction
+        self.assertEqual(before, self.c.tire_friction)
+        during = self.hop(0.3)
+        self.assertTrue(self.e.rough)
+        for est in during:
+            self.assertEqual(est.friction, before)
+
+    def test_without_the_freeze_the_hop_reads_as_low_friction(self):
+        # the old behaviour, which the freeze removes: TC on an airborne rear with almost no
+        # forward acceleration takes the road for ice
+        self.c = Calibration(est_rough_accel=math.inf)
+        self.e = Estimator(self.c, REAR)
+        self.cruise(1.0)
+        self.hop(0.3)
+        self.assertLess(self.e.friction, 0.8)
+
+    def test_the_freeze_holds_for_the_release_time_after_the_last_rough_reading(self):
+        self.cruise(1.0)
+        before = self.e.friction
+        self.hop(0.3)
+        held = []
+        for _ in range(round(1.5 / DT)):
+            held.append(self.step(14.0, 14.0 * 1.4,
+                                  activity=Activity(driving=True, tc_active=True)).friction)
+        n = round((self.c.est_rough_release - 0.1) / DT)
+        self.assertTrue(all(f == before for f in held[:n]), held[:n])
+        self.assertFalse(self.e.rough)
+        self.assertLess(held[-1], before)  # TC at the limit moves it again
+
+    def test_steady_wheels_are_not_rough(self):
+        self.cruise(2.0)
+        self.assertFalse(self.e.rough)
+
+    def test_braked_wheels_cycling_are_not_rough(self):
+        # ABS works the fronts: their speed oscillates, but the module is actuating them
+        self.cruise(1.0)
+        self.hop(0.5, activity=Activity(braking=True, abs_active=True))
+        self.assertFalse(self.e.rough)
+
+    def test_traction_control_cycling_the_driven_wheels_is_not_rough(self):
+        self.cruise(1.0)
+        for n in range(round(0.5 / DT)):
+            rear = 14.0 * (1.2 + 0.2 * math.sin(2 * math.pi * 8 * n * DT))
+            self.step(14.0, rear, activity=Activity(driving=True, tc_active=True))
+        self.assertFalse(self.e.rough)
+
+    def test_an_all_wheel_drive_car_evaluates_only_coasting(self):
+        e = Estimator(self.c, (True,) * 4)
+        for n in range(round(0.5 / DT)):
+            front = 14.0 + 0.5 * math.sin(2 * math.pi * 10 * n * DT)
+            e.step(sensors(self.c, (front, front, 14.0, 14.0)), DT, 0.0, Activity(driving=True))
+        self.assertFalse(e.rough)
+        for n in range(round(0.5 / DT)):
+            front = 14.0 + 0.5 * math.sin(2 * math.pi * 10 * n * DT)
+            e.step(sensors(self.c, (front, front, 14.0, 14.0)), DT, 0.0, Activity())
+        self.assertTrue(e.rough)
+
+    def test_a_reset_forgets_the_road(self):
+        self.cruise(1.0)
+        self.hop(0.3)
+        self.e.reset()
+        self.assertFalse(self.e.rough)

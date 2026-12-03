@@ -195,6 +195,7 @@ def ecu_state(e):
     """The scalar car's state, in the batch's terms (for the comparison)."""
     pt, est, esc = e.powertrain, e.estimator, e.esc
     return {"speed": est.speed, "sideslip": est.sideslip, "friction": est.friction,
+            "rough_ms": est.rough_ms, "rough_hold": est.rough_hold,
             "motor_torque": pt.motor_torque, "pressure0": pt.pressure[0],
             "pressure1": pt.pressure[1], "tc_f": pt.tc.factor, "rsc_f": pt.rsc.factor,
             **{f"abs_f{i}": m.factor for i, m in enumerate(pt.abs)},
@@ -209,6 +210,7 @@ def ecu_state(e):
 def batch_state(b, i, host):
     g = lambda a: host(a)[i].item()   # noqa: E731
     return {"speed": g(b.speed), "sideslip": g(b.sideslip), "friction": g(b.friction),
+            "rough_ms": g(b.rough_ms), "rough_hold": g(b.rough_hold),
             "motor_torque": g(b.motor_torque), "pressure0": g(b.pressure[0]),
             "pressure1": g(b.pressure[1]), "tc_f": g(b.tc_f), "rsc_f": g(b.rsc_f),
             **{f"abs_f{k}": g(b.abs_f[k]) for k in range(4)},
@@ -290,7 +292,7 @@ BRANCHES = (
     "slip_event_start", "axle_mu_found", "axle_mu_followed", "axle_mu_raised",
     "axle_mu_raise", "axle_mu_forgotten", "brake_floor", "est_first", "est_standing", "est_braking",
     "est_driving", "est_mean", "est_slipping", "est_bound", "est_rising", "mu_limit", "mu_held",
-    "mu_recover", "sensor_dropout", "reset")
+    "mu_recover", "mu_rough", "sensor_dropout", "reset")
 STEERING = ("esc_understeer", "mu_understeer")
 
 

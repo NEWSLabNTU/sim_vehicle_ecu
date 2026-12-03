@@ -244,3 +244,23 @@ def test_a_wheel_settling_from_a_wheelspin_is_the_scalar_cars():
                                                      B.sensors_to_batch([sensors]), dt))[0]
             assert E._bits(act.drive) == E._bits(want.drive), spin
             assert E._bits(act.brake) == E._bits(want.brake), spin
+
+
+@pytest.mark.parametrize("config", list(E.CONFIGS))
+def test_a_smooth_road_is_never_rough(config):
+    """Scensim #25: on every scripted smooth-road stream (ABS and TC cycling included; not
+    "random", whose wheel speeds jump as no road makes them) the rough-road freeze changes
+    nothing: the friction estimate is the same, bit for bit, as with the detection off."""
+    smooth = [k for k in E.KINDS if k != "random"]
+    params, kinds, runs = E.make_runs(N, STEPS, seed=1, steer=True, kinds=smooth)
+    on = E.scalar_cars(MODEL3, params, E.CONFIGS[config])
+    off = E.scalar_cars(MODEL3, [{**p, "est_rough_accel": float("inf")} for p in params],
+                        E.CONFIGS[config])
+    for reqs, sens, resets, dt in runs:
+        for i in range(N):
+            for car in (on[i], off[i]):
+                if resets[i]:
+                    car.reset()
+                car.step(reqs[i], sens[i], dt)
+            assert not on[i].estimator.rough, (kinds[i], i)
+            assert E._bits(on[i].estimator.friction) == E._bits(off[i].estimator.friction)
