@@ -1,0 +1,101 @@
+# CI (scensim's docs/design/pr-workflow-and-github-issues.md, "Component repositories"): one
+# required check, `CI`, never path-filtered (a check that never reports blocks forever); what it
+# runs depends on the event, as in scensim's own ci.yml.
+#
+#   pull_request   the PR lane (`pr`): pyflakes and the unit tests (`just check`), on the
+#                  Pythons of the ROS releases we support (Humble 3.10, Jazzy 3.12), with numpy
+#                  so the batch tests run; no ROS, no image: the package is the standard library
+#   merge_group    the queue lane (`queue`): `colcon build` and `colcon test` as a workspace
+#                  builds it, in ghcr.io/newslabntu/scensim-ci (ROS 2 Humble, apt numpy and
+#                  torch, as the lab hosts' gate runs it). It has no deps/ pins to build against.
+#   schedule, workflow_dispatch   both lanes, not required
+#
+# The `perf` tests (wall-clock speed, scensim issue 237) stay out of both, as in `just test`.
+name: CI
+
+on:
+  pull_request:
+  merge_group:
+  schedule:
+    - cron: "53 18 * * *"   # nightly, 02:53 in Taipei
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONNOUSERSITE: "1"
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+
+jobs:
+  pr:
+    if: github.event_name != 'merge_group'
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    name: pr (python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Tools
+        run: python -m pip install -q pytest pyflakes numpy
+      - name: pyflakes
+        run: python -m pyflakes sim_vehicle_ecu test
+      - name: Unit tests (not perf)
+        run: |
+          start=$(date +%s)
+          python -m pytest -q -p no:cacheprovider -m "not perf" test
+          echo "python ${{ matrix.python }}: tests $(( $(date +%s) - start )) s" >> "$GITHUB_STEP_SUMMARY"
+
+  queue:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    container:
+      # scensim's CI image (public); `latest` once scensim's ci-image.yml has run on its main,
+      # until then the image of scensim's branch ci-pr-lane
+      image: ghcr.io/newslabntu/scensim-ci:branch-ci-pr-lane
+      options: --init --user 1001
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive   # none today; a deps/ pin would build with the package
+      - name: Image
+        run: cat /etc/scensim-ci-versions
+      - name: colcon build and test
+        run: |
+          set -e
+          source /opt/ros/humble/setup.bash
+          start=$(date +%s)
+          colcon build --base-paths . --event-handlers console_cohesion+
+          colcon test --base-paths . --pytest-args -m "not perf"
+          colcon test-result --verbose
+          echo "colcon build and test: $(( $(date +%s) - start )) s" >> "$GITHUB_STEP_SUMMARY"
+
+  # The one required check. A lane skipped for this event passes; a failed or cancelled one
+  # fails it.
+  CI:
+    needs: [pr, queue]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verdict
+        run: |
+          echo "pr ${{ needs.pr.result }}, queue ${{ needs.queue.result }}"
+          for r in "${{ needs.pr.result }}" "${{ needs.queue.result }}"; do
+            case "$r" in success|skipped) ;; *) exit 1;; esac
+          done
