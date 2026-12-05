@@ -5,7 +5,7 @@ onboard computers (`Ecu`: steering, the brake module's estimates, ESC, the power
 user's car their own model of it (a RoboRacer's VESC and servo, say). The host (aib) asks
 for one by name and steps it; it never knows which it has.
 
-The interface (docs/design/roboracer-indoor-twin.md in scensim, section 2):
+The interface (docs/design/components-and-stages.md in scensim, section 2):
 
     class MyCar:
         commands = "autoware"          # what it takes: one of COMMANDS

@@ -1,5 +1,5 @@
 """The batched form of a control component: N cars (slots) stepped at once on arrays (scensim
-roadmap 092 S3; docs/design/roboracer-indoor-twin.md in scensim, section 2.6).
+roadmap 092 S3; docs/design/components-and-stages.md in scensim, section 2.6).
 
     batch = load_batch("ev", vehicle, params, seeds=[1, 2, 3])
     batch.reset_batch(np.ones(3, bool))
