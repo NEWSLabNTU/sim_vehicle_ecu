@@ -339,11 +339,13 @@ class EvPowertrain(Powertrain):
                     drive[a] -= transfer[k]
                     drive[b] += transfer[k]
         drive = tuple(drive)
-        # The friction brakes: dead time, then the pressure's first-order build-up, per axle.
+        # The friction brakes: dead time, then the pressure's first-order build-up, per axle. A
+        # brake let off (no request) is released below the floor; a standing request below it
+        # brakes (scensim #167: at walking speed, regen faded, it used to brake nothing).
         for i in range(2):
             delayed = self.brake_delay[i].step(friction[i], dt)
             self.pressure[i] = lag(self.pressure[i], delayed, dt, c.brake_time_constant)
-            if self.pressure[i] < c.brake_floor and delayed < c.brake_floor:
+            if self.pressure[i] < c.brake_floor and delayed <= 0.0:
                 self.pressure[i] = 0.0
         # ABS per wheel on its slip against the direction of travel (regen counts as braking
         # on a driven wheel); off below abs_min_speed, where the slip means little.

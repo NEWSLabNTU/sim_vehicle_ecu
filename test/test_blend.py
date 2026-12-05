@@ -15,12 +15,13 @@ from sim_vehicle_ecu.calibration import Calibration
 import blend_stop as S
 from test_calibration import MODEL3
 
-# Today's car's stops (blend_stop.py, sim_vehicle_ecu 99505b05, before the lead existed). Python
-# 3.12's sum() is compensated (batch.py), so the last bits are 3.10's.
+# Today's car's stops (blend_stop.py, sim_vehicle_ecu 99505b05, before the lead existed; the
+# brake floor on a let-off brake only since scensim #167). Python 3.12's sum() is compensated
+# (batch.py), so the last bits are 3.10's.
 TODAY = {
-    -1.0: "150897ed74d69af5623bbe87321eb892dafdc92cf39fb962acee1545a48f8834",
-    -2.5: "2621b5052a894d7c530c3fd03faf8bc673430b2f56dc9583861e270f58896b2e",
-    -4.0: "ad280d682b82d3d26f89f31183a74e9b63c70bfad98220af375986382272ee05",
+    -1.0: "4a76150c7724f2551e48115db351ba3df039d68f3ecfe21e0c8bc4e629e0361c",
+    -2.5: "7afbdc15aa67e739086755433fc4251dcd765e66ff651acd574d7830acc76d8d",
+    -4.0: "3536f3333a16b021a603a22875ac8409051b0ae1dd68f6917380f1db08fa36b0",
 }
 EXACT = sys.version_info < (3, 12)
 LEAD = 0.10   # the Model 3's: dead time 0.08 + pressure lag 0.06 - the motor's lag 0.04
