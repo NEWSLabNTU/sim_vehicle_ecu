@@ -1,5 +1,5 @@
 """The `fmu` control component: an FMI 2.0 co-simulation unit stepped as a car's component (scensim
-roadmap 091 W4; docs/design/roboracer-indoor-twin.md, 2.5).
+roadmap 091 W4; docs/design/components-and-stages.md, 2.5).
 
 A compiled model (C, C++, Simulink, Modelica, a vendor's binary) is exported as an FMI 2.0
 co-simulation unit (a `.fmu`), and this one shipped component steps it. A spec names it as any

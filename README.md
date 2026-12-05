@@ -71,7 +71,7 @@ act = component.checked(car.step(command, sensors, dt))
 
 The interface (`commands`, `__init__(vehicle, params, seed)`, `reset()`, `step(command, sensors,
 dt)`) and its rules are in `sim_vehicle_ecu/component.py` and in scensim's
-docs/design/roboracer-indoor-twin.md. It sees the car's own sensors; ground truth only as it
+docs/design/components-and-stages.md. It sees the car's own sensors; ground truth only as it
 declares it (`truth = ("speed", ...)`, from `TRUTH_INPUTS`: what its user also measured on the
 real car), in `sensors.truth`, through a `TruthFeed` with each input's latency and noise.
 `ideal` and `ev` are components too (`Ecu` with that
@@ -166,7 +166,7 @@ before, bit for bit. `regen_slip_control: false` turns it off; a spec may set th
 ## The batched form
 
 `sim_vehicle_ecu.batch` steps N cars (slots) at once on arrays, for a batched executor (scensim
-roadmap 092 S3; the contract is scensim's docs/design/roboracer-indoor-twin.md, section 2.6):
+roadmap 092 S3; the contract is scensim's docs/design/components-and-stages.md, section 2.6):
 
 ```python
 from sim_vehicle_ecu import batch
