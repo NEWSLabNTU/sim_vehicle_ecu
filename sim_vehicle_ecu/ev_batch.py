@@ -619,7 +619,7 @@ class EvBatch:
             dl = delayed[:, i]
             pr = self.pressure[i]
             pr = xp.where(p["brake_time_constant"] > 0, pr + (dl - pr) * lag["brake"], dl)
-            zero = (pr < floor) & (dl < floor)
+            zero = (pr < floor) & (dl <= 0.0)   # a let-off brake only (scensim #167)
             dbg[f"brake_floor_{i}"] = zero & (pr > 0)
             self.pressure[i] = xp.where(zero, 0.0, pr)
         # ABS per wheel

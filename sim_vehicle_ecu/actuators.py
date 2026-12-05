@@ -5,10 +5,11 @@ import math
 from collections import deque
 
 RPM = 2 * math.pi / 60  # rad/s per rpm
-# A releasing brake below this is released: PhysX keeps a slow wheel in its sticky-tire hold
-# while any brake torque at all is applied, so a pressure decaying exponentially towards 0
-# held the car for seconds (seen in Isaac: 6 s at full drive torque with 1e-10 N m left).
-# 50 N m is ~0.03 m/s^2 of braking per wheel; with the lags, the hold releases in ~0.3 s.
+# A brake let off (its request 0) is released below this: PhysX keeps a slow wheel in its
+# sticky-tire hold while any brake torque at all is applied, so a pressure decaying
+# exponentially towards 0 held the car for seconds (seen in Isaac: 6 s at full drive torque with
+# 1e-10 N m left). 50 N m is ~0.03 m/s^2 of braking per wheel; with the lags, the hold releases in
+# ~0.3 s. A standing request below it is applied (scensim #167).
 BRAKE_FLOOR = 50.0  # N m
 
 
