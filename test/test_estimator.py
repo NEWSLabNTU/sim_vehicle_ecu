@@ -3,6 +3,8 @@ friction. Pure."""
 import math
 import unittest
 
+import pytest
+
 from sim_vehicle_ecu.calibration import G, Calibration
 from sim_vehicle_ecu.estimator import Activity, Estimator
 from sim_vehicle_ecu.signals import Sensors
@@ -182,3 +184,52 @@ class FrictionTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- scensim #198: one sensor channel missing (a sensor fault) ---------------------------------
+
+def _est():
+    from sim_vehicle_ecu.calibration import Calibration
+    from sim_vehicle_ecu.estimator import Activity, Estimator
+    from test_calibration import MODEL3
+    c = Calibration.from_spec(MODEL3, {"powertrain": "ev"})
+    return c, Estimator(c, (False, False, True, True)), Activity()
+
+
+def test_a_missing_wheel_is_left_out_and_reads_no_slip():
+    from sim_vehicle_ecu.signals import Sensors
+    c, e, act = _est()
+    w = 10.0 / c.wheel_radius
+    for _ in range(20):
+        e.step(Sensors((w,) * 4, 0.0, 0.0, 0.0), 0.01, 0.0, act)
+    out = e.step(Sensors((None, w, w, w), 0.0, 0.0, 0.0), 0.01, 0.0, act)
+    assert out.speed == pytest.approx(10.0)
+    assert out.wheels[0].slip == 0.0 and out.wheels[0].spin == pytest.approx(w)
+    # the missing wheel's reading cannot move the estimate: a wild value is not read at all
+    c, f, act = _est()
+    for _ in range(20):
+        f.step(Sensors((w,) * 4, 0.0, 0.0, 0.0), 0.01, 0.0, act)
+    assert f.step(Sensors((None, w, w, w), 0.0, 0.0, 0.0), 0.01, 0.0, act).speed == out.speed
+
+
+def test_a_missing_imu_holds_sideslip_and_friction_and_integrates_nothing():
+    from sim_vehicle_ecu.signals import Sensors
+    c, e, act = _est()
+    w = 10.0 / c.wheel_radius
+    for _ in range(20):
+        e.step(Sensors((w,) * 4, 0.05, 0.5, 1.0), 0.01, 0.0, act)
+    before = (e.sideslip, e.friction)
+    out = e.step(Sensors((w,) * 4, None, None, None), 0.01, 0.0, act)
+    assert (out.sideslip, out.friction) == before
+    assert out.wheels is not None and out.speed == pytest.approx(10.0, abs=0.05)
+
+
+def test_no_wheel_at_all_predicts_from_the_imu_alone():
+    from sim_vehicle_ecu.signals import Sensors
+    c, e, act = _est()
+    w = 10.0 / c.wheel_radius
+    for _ in range(20):
+        e.step(Sensors((w,) * 4, 0.0, 0.0, 0.0), 0.01, 0.0, act)
+    v = e.speed
+    out = e.step(Sensors((None,) * 4, 0.0, -2.0, 0.0), 0.01, 0.0, act)
+    assert out.speed == pytest.approx(v - 0.02)
