@@ -59,9 +59,11 @@ class Esc:
         cap = self.c.esc_target_margin * mu * G / v
         return max(-cap, min(cap, bicycle_yaw_rate(self.c, speed, tire_angle)))
 
-    def step(self, speed, yaw_rate, sideslip, tire_angle, mu, dt):
+    def step(self, speed, yaw_rate, sideslip, tire_angle, mu, dt, enabled=True):
+        """`enabled` False: off for this step (a degraded mode on a sensor fault, scensim
+        #198), as when the calibration turns it off."""
         c = self.c
-        if not c.esc_enabled or abs(speed) < c.esc_min_speed:
+        if not enabled or not c.esc_enabled or abs(speed) < c.esc_min_speed:
             return self._settle(0.0, None, 0.0, dt, False)
         r_ref = self.target(speed, tire_angle, mu)
         err = yaw_rate - r_ref

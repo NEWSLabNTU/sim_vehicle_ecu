@@ -14,9 +14,9 @@ The host steps it every physics substep with the request the vehicle interface h
 the car's sensors read, and applies the actuation to the wheels. It reads nothing else.
 """
 from .actuators import steer
-from .esc import Esc, bicycle_yaw_rate
+from .esc import Esc
 from .estimator import Activity, Estimator
-from .powertrain import make
+from .powertrain import Degraded, make
 from .signals import Actuation
 
 
@@ -47,21 +47,26 @@ class Ecu:
         self.tire_angle = steer(self.tire_angle, request.tire_angle, dt, c.max_steer_angle,
                                 c.steer_time_constant, c.steer_rate_limit)
         est = self.estimator.step(sensors, dt, self.tire_angle, self._activity())
+        # A sensor fault (scensim #198): the degraded mode a production brake module falls back
+        # to, its warning lamps on. Without the yaw-rate and acceleration sensor, ESC and
+        # traction control are off, ABS works on the wheel speeds; without a wheel's speed, ABS
+        # is off on that wheel (base braking there), and ESC and TC, which need every wheel, too.
         imu = sensors is not None and sensors.yaw_rate is not None
-        # no yaw-rate sensor (scensim #198): the ESC is given the bicycle's yaw rate, so it
-        # sees no yaw error and does not act on a reading it does not have
-        yaw_rate = (sensors.yaw_rate if imu else
-                    bicycle_yaw_rate(c, est.speed, self.tire_angle) if sensors is not None
-                    else 0.0)
-        esc = self.esc.step(est.speed, yaw_rate, est.sideslip, self.tire_angle, est.friction, dt)
+        abs_off = (tuple(w is None for w in sensors.wheel_speeds) if sensors is not None
+                   else (False,) * 4)
+        off = sensors is not None and (not imu or any(abs_off))
+        esc = self.esc.step(est.speed, sensors.yaw_rate if imu else 0.0, est.sideslip,
+                            self.tire_angle, est.friction, dt, enabled=not off)
         torques = self.powertrain.torques(request, est.speed, dt, est.wheels, esc,
-                                          sensors.accel_x if imu else None)
+                                          sensors.accel_x if imu else None,
+                                          degraded=Degraded(off, abs_off))
         self.last = Actuation(torques.drive, torques.brake, self.tire_angle)
         self.debug = {**getattr(self.powertrain, "debug", {}),
                       "esc": (tuple(round(b) for b in esc.brake), esc.motor_factor),
                       "estimate": {"speed": est.speed, "sideslip": est.sideslip,
                                    "friction": est.friction,
-                                   "slip": est.wheels and tuple(w.slip for w in est.wheels)}}
+                                   "slip": est.wheels and tuple(w.slip for w in est.wheels)},
+                      "degraded": {"esc_off": off, "tc_off": off, "abs_off": abs_off}}
         return self.last
 
     def _activity(self):

@@ -84,17 +84,16 @@ class Estimator:
 
         One channel may be missing (scensim #198, a sensor fault): a wheel speed of None, or the
         yaw-rate and acceleration sensor's three readings None. A missing wheel is left out of
-        the speed, and its `Wheel` is the road's speed there with no slip, so ABS and traction
-        control see nothing to act on. Without the IMU the speed integrates no acceleration, the
-        wheels' places use the bicycle's yaw rate, and sideslip and friction are held, as for a
-        missing reading. With no wheel at all the speed is the IMU's prediction alone."""
+        the speed, and its `Wheel` is the road's speed there with no slip (the Ecu turns ABS off on
+        it). Without the IMU the speed integrates no acceleration, the wheels' places take no
+        yaw-rate correction, and sideslip and friction are held, as for a missing reading. With no wheel at all the speed is the IMU's prediction alone."""
         c = self.c
         if sensors is None:
             self.out = Estimate(self.speed, None, self.sideslip, self.friction)
             return self.out
         r = c.wheel_radius
         imu = sensors.yaw_rate is not None
-        yaw = sensors.yaw_rate if imu else bicycle_yaw_rate(c, self.speed, tire_angle)
+        yaw = sensors.yaw_rate if imu else 0.0   # no yaw rate: the wheels' places uncorrected
         ok = [w is not None for w in sensors.wheel_speeds]
         road = [w * r if w is not None else None for w in sensors.wheel_speeds]
         place = self._places(yaw, tire_angle)
