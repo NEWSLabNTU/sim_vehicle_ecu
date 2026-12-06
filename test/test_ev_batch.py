@@ -150,14 +150,17 @@ def _bits_t(a):
     return a.tobytes()
 
 
+@pytest.mark.parametrize("faults", [False, True])
 @pytest.mark.parametrize("device", _devices())
 @pytest.mark.parametrize("config", ["rear_open", "rear_lsd", "all_open_static"])
-def test_torch_equals_numpy_bit_for_bit(device, config):
+def test_torch_equals_numpy_bit_for_bit(device, config, faults):
     """Steering included: xp.sin_cos is the same in every namespace (32 slots at most on a GPU
-    shared with others)."""
+    shared with others). `faults`: single channels missing too (scensim #198)."""
     torch = _torch()
     n = 16
     params, kinds, runs = E.make_runs(n, 600, seed=11, steer=True)
+    if faults:
+        runs = E.channel_faults(runs, seed=12, share=0.01)
     per = [{**E.CONFIGS[config], **p} for p in params]
     a = B.load_batch("ev", MODEL3, per, list(range(n)))
     t = B.load_batch("ev", MODEL3, per, list(range(n)), array_api="torch", device=device)
@@ -272,3 +275,13 @@ def test_the_batch_keys_carry_a_missing_channel_and_back():
     assert back[0] == s and back[1] == i and back[2] is None
     # all channels there: no new keys, today's dict
     assert "valid_wheels" not in B.sensors_to_batch([Sensors((5.0,) * 4, 0.0, 0.0, 0.0)])
+
+
+def test_a_car_that_steers_with_a_channel_missing_is_its_scalar_car_within_the_trig_tolerance():
+    """Without the IMU the estimate and the ESC take the bicycle's yaw rate, whose tan is
+    xp.sin_cos's in the batch and math's in the scalar form."""
+    params, kinds, runs = E.make_runs(21, STEPS, seed=13, steer=True)
+    runs = E.channel_faults(runs, seed=13)
+    b, cars = batch_and_cars("rear_open", params)
+    worst = E.compare(b, cars, runs, rtol=RTOL, atol=1e-9)
+    assert worst < 1e-9
