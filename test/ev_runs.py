@@ -301,3 +301,32 @@ def folded(hits):
         base = k.rstrip("0123").rstrip("_") if k[-1].isdigit() else k
         out[base] = out.get(base, 0) + v
     return out
+
+
+def channel_faults(runs, seed=0, share=0.004, length=(5, 60)):
+    """`runs` with single channels missing (scensim #198, a sensor fault): per slot, windows
+    where one wheel speed sensor reads None, or the yaw-rate and acceleration sensor (its three
+    readings None together). A step's whole-reading dropout (None) stays as it was."""
+    rng = np.random.default_rng(seed)
+    n = len(runs[0][1])
+    left = [0] * n      # steps left in the slot's window
+    which = [None] * n  # 0-3: that wheel; "imu"
+    out = []
+    for reqs, sens, resets, dt in runs:
+        faulted = []
+        for i, s in enumerate(sens):
+            if left[i] == 0 and rng.random() < share:
+                left[i] = int(rng.integers(*length))
+                which[i] = ("imu", 0, 1, 2, 3)[int(rng.integers(5))]
+            if left[i] and s is not None:
+                if which[i] == "imu":
+                    s = s._replace(yaw_rate=None, accel_x=None, accel_y=None)
+                else:
+                    w = list(s.wheel_speeds)
+                    w[which[i]] = None
+                    s = s._replace(wheel_speeds=tuple(w))
+            if left[i]:
+                left[i] -= 1
+            faulted.append(s)
+        out.append((reqs, faulted, resets, dt))
+    return out

@@ -244,3 +244,31 @@ def test_a_wheel_settling_from_a_wheelspin_is_the_scalar_cars():
                                                      B.sensors_to_batch([sensors]), dt))[0]
             assert E._bits(act.drive) == E._bits(want.drive), spin
             assert E._bits(act.brake) == E._bits(want.brake), spin
+
+
+# --- scensim #198: one sensor channel missing (a sensor fault) ---------------------------------
+
+@pytest.mark.parametrize("config", ["rear_open", "front_open"])
+def test_a_slot_with_one_channel_missing_is_its_scalar_car_bit_for_bit(config):
+    params, kinds, runs = E.make_runs(N, STEPS, seed=11)
+    runs = E.channel_faults(runs, seed=11)
+    missing = sum(1 for _, sens, _, _ in runs for s in sens if s is not None
+                  and (None in s.wheel_speeds or s.yaw_rate is None))
+    assert missing > 200   # the windows did land
+    b, cars = batch_and_cars(config, params)
+    worst = E.compare(b, cars, runs, rtol=None if EXACT else 1e-12)
+    assert worst == 0.0 or not EXACT
+
+
+def test_the_batch_keys_carry_a_missing_channel_and_back():
+    s = Sensors((5.0, None, 5.0, 5.0), 0.1, 0.2, 0.3)
+    i = Sensors((5.0,) * 4, None, None, None)
+    a = B.sensors_to_batch([s, i, None])
+    assert a["valid"].tolist() == [True, True, False]
+    assert a["valid_wheels"].tolist() == [[True, False, True, True], [True] * 4, [False] * 4]
+    assert a["valid_imu"].tolist() == [True, False, False]
+    assert a["wheel_speeds"][0, 1] == 0.0 and a["yaw_rate"][1] == 0.0
+    back = B.batch_to_sensors(a)
+    assert back[0] == s and back[1] == i and back[2] is None
+    # all channels there: no new keys, today's dict
+    assert "valid_wheels" not in B.sensors_to_batch([Sensors((5.0,) * 4, 0.0, 0.0, 0.0)])
