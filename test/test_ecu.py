@@ -117,3 +117,66 @@ class EcuTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DegradedTest(unittest.TestCase):
+    """scensim #198: a sensor fault puts the brake module in a degraded mode, as a production one
+    does on a sensor fault (its warning lamps): without the yaw-rate and acceleration sensor, ESC
+    and traction control are off and ABS keeps working on the wheel speeds; without a wheel's
+    speed sensor, ABS is off on that wheel's channel (base braking there), and ESC and traction
+    control, which need every wheel, are off. Ecu.debug["degraded"] records it."""
+
+    def setUp(self):
+        self.c = Calibration(esc_enabled=True, steer_rate_limit=1.0)
+        self.given = Given()
+        self.ecu = Ecu(self.c, estimator=self.given)
+        w = 20.0 / self.c.wheel_radius
+        self.w = w
+        # wheel 2 locking under the brakes: ABS's to release
+        self.given.estimate = Estimate(
+            20.0, tuple(pt.Wheel(w, s) for s in (0.0, 0.0, -0.3, 0.0)), -0.12, 0.4)
+        self.req = Request(acceleration=-2.0, velocity=10.0, tire_angle=0.05)
+
+    def run_with(self, sensors, steps=40):
+        act = None
+        for _ in range(steps):
+            act = self.ecu.step(self.req, sensors, DT)
+        return act
+
+    def test_all_sensors_there_is_no_degraded_mode(self):
+        act = self.run_with(Sensors((self.w,) * 4, 0.6, 0.0, 0.0))
+        self.assertGreater(act.brake[1], act.brake[0])          # the ESC acts
+        self.assertLess(self.ecu.powertrain.abs[2].factor, 1.0)  # ABS on wheel 2
+        self.assertEqual(self.ecu.debug["degraded"],
+                         {"esc_off": False, "tc_off": False, "abs_off": (False,) * 4})
+
+    def test_no_imu_turns_esc_and_tc_off_and_keeps_abs(self):
+        act = self.run_with(Sensors((self.w,) * 4, None, None, None))
+        self.assertEqual(act.brake[0], act.brake[1])             # no ESC brake on either front
+        self.assertEqual(self.ecu.esc.brake, [0.0] * 4)
+        self.assertLess(self.ecu.powertrain.abs[2].factor, 1.0)  # ABS still on wheel 2
+        self.assertEqual(self.ecu.debug["degraded"],
+                         {"esc_off": True, "tc_off": True, "abs_off": (False,) * 4})
+
+    def test_a_missing_wheel_turns_its_abs_channel_off_and_esc_and_tc(self):
+        act = self.run_with(Sensors((self.w, self.w, None, self.w), 0.6, 0.0, 0.0))
+        self.assertEqual(self.ecu.powertrain.abs[2].factor, 1.0)  # base braking on wheel 2
+        self.assertEqual(act.brake[0], act.brake[1])
+        self.assertEqual(self.ecu.debug["degraded"],
+                         {"esc_off": True, "tc_off": True, "abs_off": (False, False, True, False)})
+
+    def test_traction_control_is_off_without_the_imu(self):
+        c = Calibration()
+        ecu = Ecu(c, estimator=Given())
+        w = 5.0 / c.wheel_radius
+        # a driven (rear) wheel spinning past the slip limit: TC's to cut
+        ecu.estimator.estimate = Estimate(
+            5.0, tuple(pt.Wheel(w, s) for s in (0.0, 0.0, 0.5, 0.5)), 0.0, 1.0)
+        req = Request(acceleration=3.0, velocity=20.0)
+        for _ in range(30):
+            ecu.step(req, Sensors((w,) * 4, 0.0, 0.0, 0.0), DT)
+        self.assertLess(ecu.powertrain.tc.factor, 1.0)
+        ecu.reset()
+        for _ in range(30):
+            ecu.step(req, Sensors((w,) * 4, None, None, None), DT)
+        self.assertEqual(ecu.powertrain.tc.factor, 1.0)

@@ -285,3 +285,31 @@ def test_a_car_that_steers_with_a_channel_missing_is_its_scalar_car_within_the_t
     b, cars = batch_and_cars("rear_open", params)
     worst = E.compare(b, cars, runs, rtol=RTOL, atol=1e-9)
     assert worst < 1e-9
+
+
+def test_the_batch_reports_the_scalar_cars_degraded_mode():
+    """scensim #198: debug's degraded_esc_off, degraded_tc_off and degraded_abs_off_<i> are the
+    scalar Ecu.debug["degraded"] of each slot, every step."""
+    params, kinds, runs = E.make_runs(8, 400, seed=17)
+    runs = E.channel_faults(runs, seed=17, share=0.02)
+    b, cars = batch_and_cars("rear_open", params)
+    for c in cars:
+        c.reset()
+    b.reset_batch(np.ones(8, bool))
+    seen = 0
+    for reqs, sens, resets, dt in runs:
+        if resets.any():
+            b.reset_batch(resets)
+            for c, r in zip(cars, resets):
+                if r:
+                    c.reset()
+        b.step_batch(B.commands_to_batch("autoware", reqs), B.sensors_to_batch(sens), dt)
+        for i, (c, q, s) in enumerate(zip(cars, reqs, sens)):
+            c.step(q, s, dt)
+            d = c.debug["degraded"]
+            got = {"esc_off": bool(b.debug["degraded_esc_off"][i]),
+                   "tc_off": bool(b.debug["degraded_tc_off"][i]),
+                   "abs_off": tuple(bool(b.debug[f"degraded_abs_off_{j}"][i]) for j in range(4))}
+            assert got == d, (i, got, d)
+            seen += d["esc_off"]
+    assert seen > 50
