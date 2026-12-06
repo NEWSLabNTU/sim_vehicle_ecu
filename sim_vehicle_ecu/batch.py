@@ -12,7 +12,10 @@ The arrays are the scalar NamedTuples' fields, struct of arrays, slot first:
   index into MOTOR_MODES, -1 none), value, servo (NaN: none), age}; each [N], with `valid` [N]
   (False where the scalar form gets None: `autoware` before its first command).
 - sensors: {wheel_speeds [N, 4], yaw_rate, accel_x, accel_y [N], valid [N] (False where the
-  scalar form gets None: the first step after a reset), truth {name: [N] or [N, k]}, declared
+  scalar form gets None: the first step after a reset), optionally valid_wheels [N, 4] and
+  valid_imu [N] (scensim #198: one channel missing, a sensor fault; False where the scalar
+  form's wheel speed, or its yaw rate and accelerations, are None; absent: all there in a valid
+  slot), truth {name: [N] or [N, k]}, declared
   names only, and truth_valid {name: [N]}: False where that slot's reading lacks the name (the
   scalar form's truth dict without it), its values then zeros that are not a reading}.
 - actuation: {drive [N, 4], brake [N, 4], tire_angle [N], telemetry {key: [N]} (optional)}.
@@ -124,11 +127,23 @@ def sensors_to_batch(sensors, truth_names=()):
     truth = {name: np.zeros((n, TRUTH_WIDTH[name]) if TRUTH_WIDTH[name] else n, DTYPE)
              for name in truth_names}
     have = {name: np.zeros(n, bool) for name in truth_names}
+    # one channel missing (scensim #198): valid_wheels [N, 4] and valid_imu [N], only when some
+    # slot has one; absent, every channel of a valid slot is there
+    partial = any(s is not None and (None in s.wheel_speeds or s.yaw_rate is None)
+                  for s in sensors)
+    if partial:
+        out["valid_wheels"] = np.zeros((n, 4), bool)
+        out["valid_imu"] = np.zeros(n, bool)
     for i, s in enumerate(sensors):
         if s is None:
             continue
-        out["wheel_speeds"][i] = s.wheel_speeds
-        out["yaw_rate"][i], out["accel_x"][i], out["accel_y"][i] = s.yaw_rate, s.accel_x, s.accel_y
+        out["wheel_speeds"][i] = [0.0 if w is None else w for w in s.wheel_speeds]
+        if s.yaw_rate is not None:
+            out["yaw_rate"][i], out["accel_x"][i], out["accel_y"][i] = (s.yaw_rate, s.accel_x,
+                                                                        s.accel_y)
+        if partial:
+            out["valid_wheels"][i] = [w is not None for w in s.wheel_speeds]
+            out["valid_imu"][i] = s.yaw_rate is not None
         for name in truth_names:
             if name in (s.truth or {}):   # a reading not available yet: absent, as for the scalar
                 truth[name][i] = s.truth[name]
@@ -153,9 +168,15 @@ def batch_to_sensors(arrays, truth_names=()):
                     continue
                 v = arrays["truth"][name][i]
                 truth[name] = tuple(float(x) for x in v) if np.ndim(v) else float(v)
-        out.append(signals.Sensors(tuple(float(x) for x in arrays["wheel_speeds"][i]),
-                                   float(arrays["yaw_rate"][i]), float(arrays["accel_x"][i]),
-                                   float(arrays["accel_y"][i]), truth))
+        vw = arrays.get("valid_wheels")
+        vi = arrays.get("valid_imu")
+        wheels = tuple(float(x) if vw is None or vw[i][j] else None
+                       for j, x in enumerate(arrays["wheel_speeds"][i]))
+        imu = vi is None or bool(vi[i])
+        out.append(signals.Sensors(wheels,
+                                   float(arrays["yaw_rate"][i]) if imu else None,
+                                   float(arrays["accel_x"][i]) if imu else None,
+                                   float(arrays["accel_y"][i]) if imu else None, truth))
     return out
 
 

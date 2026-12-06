@@ -396,11 +396,16 @@ class EvBatch:
         gear = xp.where(valid_c, xp.asarray(commands["gear"], xp.int64), GEAR_DRIVE)
         # the sensors (sv: a reading this step)
         sv = xp.asarray(sensors["valid"], xp.bool)
+        # one channel missing (scensim #198): wk[i] a wheel speed there, ak the yaw-rate and
+        # acceleration sensor there (Estimator.step's missing channels)
+        vw, vi = sensors.get("valid_wheels"), sensors.get("valid_imu")
+        wk = [sv if vw is None else sv & xp.asarray(vw, xp.bool)[:, i] for i in range(4)]
+        ak = sv if vi is None else sv & xp.asarray(vi, xp.bool)
         ws = xp.asarray(sensors["wheel_speeds"], f64)
-        w = [xp.where(sv, ws[:, i], 0.0) for i in range(4)]
-        yaw = xp.where(sv, xp.asarray(sensors["yaw_rate"], f64), 0.0)
-        ax = xp.where(sv, xp.asarray(sensors["accel_x"], f64), 0.0)
-        ay = xp.where(sv, xp.asarray(sensors["accel_y"], f64), 0.0)
+        w = [xp.where(wk[i], ws[:, i], 0.0) for i in range(4)]
+        yaw = xp.where(ak, xp.asarray(sensors["yaw_rate"], f64), 0.0)
+        ax = xp.where(ak, xp.asarray(sensors["accel_x"], f64), 0.0)
+        ay = xp.where(ak, xp.asarray(sensors["accel_y"], f64), 0.0)
 
         # 1. the power steering (actuators.steer)
         limit = p["max_steer_angle"]
@@ -429,26 +434,36 @@ class EvBatch:
         road = [x * r for x in w]
         beta = self.sideslip
         half = p["half"]
+        # without the IMU the wheels' places take the bicycle's yaw rate at the speed so far
+        yaw_e = xp.where(ak | ~sv, yaw, self._bicycle(self.speed, tan_d))
         place = []
         for i, y in enumerate((half, -half, half, -half)):
             if i < 2:
-                place.append((cos_d + beta * sin_d, yaw * (p["wheel_base"] * sin_d - y * cos_d)))
+                place.append((cos_d + beta * sin_d, yaw_e * (p["wheel_base"] * sin_d - y * cos_d)))
             else:
-                place.append((xp.ones(n), -yaw * y))
+                place.append((xp.ones(n), -yaw_e * y))
         body = [(u - b) / k for u, (k, b) in zip(road, place)]
-        mean = _sum0(body) / 4
-        # _speed
-        standing = ((xp.abs(body[0]) < 0.05) & (xp.abs(body[1]) < 0.05)
-                    & (xp.abs(body[2]) < 0.05) & (xp.abs(body[3]) < 0.05)
-                    & (xp.abs(self.speed) < 0.1))
+        seen = [xp.where(k_, u, 0.0) for k_, u in zip(wk, body)]
+        count = _sum0([xp.where(k_, 1.0, 0.0) for k_ in wk])
+        anyw = count > 0
+        mean = _sum0(seen) / xp.where(anyw, count, 1.0)
+        # _speed, over the wheels there
+        standing = xp.abs(self.speed) < 0.1
+        for k_, u in zip(wk, body):
+            standing = standing & (~k_ | (xp.abs(u) < 0.05))
         direction_e = xp.where(xp.where(self.speed != 0, self.speed, mean) >= 0, 1.0, -1.0)
-        best = direction_e * body[0]
-        worst = best
-        for u in body[1:]:
-            best = _mx(xp, best, direction_e * u)
-            worst = _mn(xp, worst, direction_e * u)
-        free = [u for u, dr in zip(body, self.driven) if not dr]
-        drive_candidate = _sum0(free) / len(free) if free else direction_e * worst
+        best = xp.where(wk[0], direction_e * body[0], -xp.inf)
+        worst = xp.where(wk[0], direction_e * body[0], xp.inf)
+        for k_, u in zip(wk[1:], body[1:]):
+            best = xp.where(k_, _mx(xp, best, direction_e * u), best)
+            worst = xp.where(k_, _mn(xp, worst, direction_e * u), worst)
+        free = [(k_, u) for k_, u, dr in zip(wk, body, self.driven) if not dr]
+        if free:
+            nf = _sum0([xp.where(k_, 1.0, 0.0) for k_, _ in free])
+            fm = _sum0([xp.where(k_, u, 0.0) for k_, u in free]) / xp.where(nf > 0, nf, 1.0)
+            drive_candidate = xp.where(nf > 0, fm, direction_e * worst)
+        else:
+            drive_candidate = direction_e * worst
         candidate = xp.where(a_braking, direction_e * best,
                              xp.where(a_driving, drive_candidate, mean))
         predicted = self.speed + ax * dt
@@ -460,8 +475,10 @@ class EvBatch:
         moving = predicted + (candidate - predicted) * k
         started = self.started
         speed_new = xp.where(started, xp.where(standing, mean, moving), mean)
+        # no wheel at all: the acceleration alone once started, else held
+        speed_new = xp.where(anyw, speed_new, xp.where(started, predicted, self.speed))
         v = self.speed = xp.where(sv, speed_new, self.speed)
-        self.started = started | sv
+        self.started = started | (sv & anyw)
         dbg.update(est_first=sv & ~started, est_standing=sv & started & standing,
                    est_braking=sv & started & ~standing & a_braking,
                    est_driving=sv & started & ~standing & ~a_braking & a_driving,
@@ -470,16 +487,19 @@ class EvBatch:
                    est_bound=sv & started & ~standing & slipping & a_braking & below,
                    est_rising=sv & started & ~standing & slipping & a_braking & ~below)
         slip = []
-        for u, (kk, b) in zip(road, place):
+        for i, (u, (kk, b)) in enumerate(zip(road, place)):
             ground = kk * v + b
-            slip.append((u - ground) / (xp.abs(ground) + p["est_slip_offset"]))
+            slip.append(xp.where(wk[i] | ~sv, (u - ground) / (xp.abs(ground) + p["est_slip_offset"]),
+                                 0.0))
+            # a missing wheel: the road's speed there, no slip (Estimator.step)
+            w[i] = xp.where(sv & ~wk[i], ground / r, w[i])
         # _sideslip
         fast = xp.abs(v) >= SIDESLIP_MIN_SPEED
         rate = ay / xp.where(fast, v, 1.0) - yaw
         tau = p["est_sideslip_washout"]
         leak = xp.where(tau > 0, self.sideslip * dt / xp.where(tau > 0, tau, 1.0), 0.0)
         ss = xp.where(fast, self.sideslip + (rate * dt - leak), 0.0)
-        self.sideslip = ss = xp.where(sv, ss, self.sideslip)
+        self.sideslip = ss = xp.where(ak, ss, self.sideslip)
         # _friction
         reached = xpmod.hypot(xp, ax, ay) / self.g
         want = self._bicycle(v, tan_d)
@@ -498,9 +518,11 @@ class EvBatch:
         away = _mn(xp, p["tire_friction"], fr + p["est_mu_recover_rate"] * dt)
         away = _mx(xp, away, _mn(xp, reached, p["tire_friction"]))
         fr_new = xp.where(at_limit, xp.where(held, fr, at), away)
-        mu = self.friction = xp.where(sv, fr_new, fr)
-        dbg.update(mu_limit=sv & at_limit & ~held, mu_held=sv & held, mu_recover=sv & ~at_limit,
-                   mu_understeer=sv & understeer)
+        mu = self.friction = xp.where(ak, fr_new, fr)
+        dbg.update(mu_limit=ak & at_limit & ~held, mu_held=ak & held, mu_recover=ak & ~at_limit,
+                   mu_understeer=ak & understeer)
+        # the ESC without a yaw-rate sensor: the bicycle's yaw rate, no error (Ecu.step)
+        yaw = xp.where(sv & ~ak, self._bicycle(v, tan_d), yaw)
 
         # 4. the stability control (esc.Esc.step)
         esc_on = p["esc_enabled"] & (xp.abs(v) >= p["esc_min_speed"])
@@ -542,7 +564,7 @@ class EvBatch:
         park, neutral = gear == GEAR_PARK, gear == GEAR_NEUTRAL
         hold = park | ((xp.abs(vel) < 0.01) & (acc <= 0.01) & (xp.abs(v) < 0.1))
         motor_prev = self.motor_torque
-        self._regen_slip(direction, v, w, slip, ax, sv, hold, dt, lag)
+        self._regen_slip(direction, v, w, slip, ax, sv, ak, hold, dt, lag)
         capped_now = xp.zeros(n, xp.bool)
         idle = hold | neutral
         self.abs_event = xp.where(idle | (xp.abs(v) < p["abs_min_speed"]), False,
@@ -563,7 +585,7 @@ class EvBatch:
         excess = braking & (regen_force > own)
         cap = (p["grip_share"] * self.axle_mu * self._axle_load_share(ax) * p["mass"] * G)
         top = _mx(xp, cap, own)
-        capping = braking & self.axle_known & sv & (regen_force > top)
+        capping = braking & self.axle_known & ak & (regen_force > top)
         regen_force = xp.where(capping, top, regen_force)
         capped_now = capping
         cut = (regen_force > own) & (self.rsc_f < 1.0)
@@ -691,8 +713,8 @@ class EvBatch:
         self.debug[f"diff_transfer_{axle}"] = sv & (want != 0)
         return want
 
-    def _regen_slip(self, direction, speed, w, slip, accel, sv, hold, dt, lag):
-        """EvPowertrain.regen_slip over N slots (sv: wheels and accel known)."""
+    def _regen_slip(self, direction, speed, w, slip, accel, sv, ak, hold, dt, lag):
+        """EvPowertrain.regen_slip over N slots (sv: wheels known; ak: accel known too)."""
         xp, p = self.xp, self.p
         dbg = self.debug
         r = p["wheel_radius"]
@@ -720,20 +742,21 @@ class EvBatch:
         applied = (-self.motor_torque * p["gear_ratio"] + 2 * own) / r
         self.since_spin = xp.where(lock < p["neg_reapply"], 0.0, self.since_spin + dt)
         settled = self.since_spin >= p["regen_spin_settle"]
-        short = ~sv | (settled & (carried < p["deficit_keep"] * applied))
+        short = ~ak | (settled & (carried < p["deficit_keep"] * applied))
         have = sv & self.spins_known
+        have_a = have & ak   # the slower test needs the acceleration
         rates = [(u - u0) / lag["dt"] for u, u0 in zip(spins, self.last_spins)]
         rate = _sum0(rates) / len(rates)
         least = rates[0]
         for x in rates[1:]:
             least = _mn(xp, least, x)
         slower = direction * accel - least
-        runaway = have & short & (lock > p["regen_runaway_slip"]) & (slower > p["regen_runaway_decel"])
+        runaway = have_a & short & (lock > p["regen_runaway_slip"]) & (slower > p["regen_runaway_decel"])
         # not while the excess falls (a wheel settling from a wheelspin; scensim issue 106)
         falling = self.slower_known & (slower < self.last_slower)
-        growing = have & settled & (slower > p["regen_slip_growth"]) & ~falling
-        self.last_slower = xp.where(have, slower, 0.0)
-        self.slower_known = have
+        growing = have_a & settled & (slower > p["regen_slip_growth"]) & ~falling
+        self.last_slower = xp.where(have_a, slower, 0.0)
+        self.slower_known = have_a
         self.last_spins = [xp.where(sv, u, u0) for u, u0 in zip(spins, self.last_spins)]
         self.spins_known = sv
         rsc_active = self.rsc_f < 1.0
@@ -745,7 +768,7 @@ class EvBatch:
         self.rsc_f = _modulate(xp, self.rsc_f, rsc_in, en, p["regen_slip_release"],
                                p["regen_slip_reapply"], p["regen_release_rate"],
                                p["regen_apply_rate"], p["rsc_creep"], dt)
-        cont = on   # on implies a reading (accel known)
+        cont = on & ak   # the axle's grip is read with the acceleration only
         self.slip_event = self.slip_event & cont
         weight = self._axle_load_share(accel) * p["mass"] * G
         start = cont & regen & limit & ~self.slip_event

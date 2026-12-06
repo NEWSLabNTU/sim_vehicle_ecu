@@ -24,7 +24,11 @@ class Request(NamedTuple):
 
 class Sensors(NamedTuple):
     """What the car's own sensors read: the four wheel speed sensors and the brake module's
-    yaw-rate and acceleration sensor. Body frame: x forward, y left, z up."""
+    yaw-rate and acceleration sensor. Body frame: x forward, y left, z up.
+
+    One sensor may be missing (scensim #198, a sensor fault): a wheel speed of None, or the
+    yaw-rate and acceleration sensor's three readings None together. The estimator then leaves
+    it out (`sim_vehicle_ecu.estimator.Estimator.step`)."""
 
     wheel_speeds: tuple = (0.0,) * 4  # rad/s, + rolling forward
     yaw_rate: float = 0.0  # rad/s, + turning left

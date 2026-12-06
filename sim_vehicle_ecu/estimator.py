@@ -80,29 +80,48 @@ class Estimator:
 
     def step(self, sensors, dt, tire_angle, activity):
         """This step's `Estimate` from `sensors` (None: no reading yet, as before the first
-        physics step: the speed held, no wheels)."""
+        physics step: the speed held, no wheels).
+
+        One channel may be missing (scensim #198, a sensor fault): a wheel speed of None, or the
+        yaw-rate and acceleration sensor's three readings None. A missing wheel is left out of
+        the speed, and its `Wheel` is the road's speed there with no slip, so ABS and traction
+        control see nothing to act on. Without the IMU the speed integrates no acceleration, the
+        wheels' places use the bicycle's yaw rate, and sideslip and friction are held, as for a
+        missing reading. With no wheel at all the speed is the IMU's prediction alone."""
         c = self.c
         if sensors is None:
             self.out = Estimate(self.speed, None, self.sideslip, self.friction)
             return self.out
         r = c.wheel_radius
-        road = [w * r for w in sensors.wheel_speeds]
-        place = self._places(sensors.yaw_rate, tire_angle)
+        imu = sensors.yaw_rate is not None
+        yaw = sensors.yaw_rate if imu else bicycle_yaw_rate(c, self.speed, tire_angle)
+        ok = [w is not None for w in sensors.wheel_speeds]
+        road = [w * r if w is not None else None for w in sensors.wheel_speeds]
+        place = self._places(yaw, tire_angle)
         # what each wheel says of the car's speed, its place on the car taken out
-        body = [(u - b) / k for u, (k, b) in zip(road, place)]
-        if self.started:
-            self.speed = self._speed(body, sensors.accel_x, dt, activity)
+        body = [(u - b) / k if u is not None else None for u, (k, b) in zip(road, place)]
+        seen = [u for u in body if u is not None]
+        accel_x = sensors.accel_x if imu else 0.0
+        if not seen:
+            if self.started:  # no wheel: the acceleration alone
+                self.speed = self.speed + accel_x * dt
+        elif self.started:
+            self.speed = self._speed(body, accel_x, dt, activity)
         else:  # the first reading: the wheels, as a module waking up takes them
-            self.speed = sum(body) / len(body)
+            self.speed = sum(seen) / len(seen)
             self.started = True
         v = self.speed
         wheels = []
-        for w, u, (k, b) in zip(sensors.wheel_speeds, road, place):
+        for w, u, (k, b), here in zip(sensors.wheel_speeds, road, place, ok):
             ground = k * v + b  # the road's speed along this wheel
-            wheels.append(Wheel(w, (u - ground) / (abs(ground) + c.est_slip_offset)))
+            if here:
+                wheels.append(Wheel(w, (u - ground) / (abs(ground) + c.est_slip_offset)))
+            else:
+                wheels.append(Wheel(ground / r, 0.0))
         wheels = tuple(wheels)
-        self._sideslip(v, sensors, dt)
-        self._friction(v, sensors, dt, tire_angle, activity)
+        if imu:
+            self._sideslip(v, sensors, dt)
+            self._friction(v, sensors, dt, tire_angle, activity)
         self.out = Estimate(v, wheels, self.sideslip, self.friction)
         return self.out
 
@@ -123,8 +142,10 @@ class Estimator:
                 out.append((1.0, -yaw_rate * y))
         return out
 
-    def _speed(self, road, accel_x, dt, activity):
+    def _speed(self, body, accel_x, dt, activity):
+        """`body`: each wheel's say of the speed, None for a missing one (at least one there)."""
         c = self.c
+        road = [u for u in body if u is not None]
         mean = sum(road) / len(road)
         if all(abs(u) < 0.05 for u in road) and abs(self.speed) < 0.1:
             return mean  # standing: the wheels are the truth, and the integral's bias goes
@@ -132,7 +153,7 @@ class Estimator:
         if activity.braking:
             candidate = direction * max(direction * u for u in road)
         elif activity.driving:
-            free = [u for u, d in zip(road, self.driven) if not d]
+            free = [u for u, d in zip(body, self.driven) if not d and u is not None]
             candidate = (sum(free) / len(free) if free
                          else direction * min(direction * u for u in road))
         else:

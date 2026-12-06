@@ -14,7 +14,7 @@ The host steps it every physics substep with the request the vehicle interface h
 the car's sensors read, and applies the actuation to the wheels. It reads nothing else.
 """
 from .actuators import steer
-from .esc import Esc
+from .esc import Esc, bicycle_yaw_rate
 from .estimator import Activity, Estimator
 from .powertrain import make
 from .signals import Actuation
@@ -47,10 +47,15 @@ class Ecu:
         self.tire_angle = steer(self.tire_angle, request.tire_angle, dt, c.max_steer_angle,
                                 c.steer_time_constant, c.steer_rate_limit)
         est = self.estimator.step(sensors, dt, self.tire_angle, self._activity())
-        yaw_rate = sensors.yaw_rate if sensors is not None else 0.0
+        imu = sensors is not None and sensors.yaw_rate is not None
+        # no yaw-rate sensor (scensim #198): the ESC is given the bicycle's yaw rate, so it
+        # sees no yaw error and does not act on a reading it does not have
+        yaw_rate = (sensors.yaw_rate if imu else
+                    bicycle_yaw_rate(c, est.speed, self.tire_angle) if sensors is not None
+                    else 0.0)
         esc = self.esc.step(est.speed, yaw_rate, est.sideslip, self.tire_angle, est.friction, dt)
         torques = self.powertrain.torques(request, est.speed, dt, est.wheels, esc,
-                                          sensors.accel_x if sensors is not None else None)
+                                          sensors.accel_x if imu else None)
         self.last = Actuation(torques.drive, torques.brake, self.tire_angle)
         self.debug = {**getattr(self.powertrain, "debug", {}),
                       "esc": (tuple(round(b) for b in esc.brake), esc.motor_factor),

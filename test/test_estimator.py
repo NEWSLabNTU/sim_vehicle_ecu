@@ -204,7 +204,7 @@ def test_a_missing_wheel_is_left_out_and_reads_no_slip():
         e.step(Sensors((w,) * 4, 0.0, 0.0, 0.0), 0.01, 0.0, act)
     out = e.step(Sensors((None, w, w, w), 0.0, 0.0, 0.0), 0.01, 0.0, act)
     assert out.speed == pytest.approx(10.0)
-    assert out.wheels[0].slip == 0.0 and out.wheels[0].spin == pytest.approx(w)
+    assert out.wheels[0].slip == 0.0 and out.wheels[0].rotation_speed == pytest.approx(w)
     # the missing wheel's reading cannot move the estimate: a wild value is not read at all
     c, f, act = _est()
     for _ in range(20):
