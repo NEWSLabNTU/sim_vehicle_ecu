@@ -434,8 +434,8 @@ class EvBatch:
         road = [x * r for x in w]
         beta = self.sideslip
         half = p["half"]
-        # without the IMU the wheels' places take the bicycle's yaw rate at the speed so far
-        yaw_e = xp.where(ak | ~sv, yaw, self._bicycle(self.speed, tan_d))
+        # without the IMU (yaw 0 there) the wheels' places take no yaw-rate correction
+        yaw_e = yaw
         place = []
         for i, y in enumerate((half, -half, half, -half)):
             if i < 2:
@@ -521,11 +521,15 @@ class EvBatch:
         mu = self.friction = xp.where(ak, fr_new, fr)
         dbg.update(mu_limit=ak & at_limit & ~held, mu_held=ak & held, mu_recover=ak & ~at_limit,
                    mu_understeer=ak & understeer)
-        # the ESC without a yaw-rate sensor: the bicycle's yaw rate, no error (Ecu.step)
-        yaw = xp.where(sv & ~ak, self._bicycle(v, tan_d), yaw)
+        # the degraded mode on a sensor fault (Ecu.step): ESC and TC off without the IMU or a
+        # wheel, ABS off on a missing wheel's channel
+        off = sv & ~(ak & wk[0] & wk[1] & wk[2] & wk[3])
+        abs_off = [sv & ~k_ for k_ in wk]
+        dbg.update(degraded_esc_off=off, degraded_tc_off=off,
+                   **{f"degraded_abs_off_{i}": abs_off[i] for i in range(4)})
 
         # 4. the stability control (esc.Esc.step)
-        esc_on = p["esc_enabled"] & (xp.abs(v) >= p["esc_min_speed"])
+        esc_on = p["esc_enabled"] & (xp.abs(v) >= p["esc_min_speed"]) & ~off
         vv = _mx(xp, xp.abs(v), 0.1)
         cap = p["esc_target_margin"] * mu * G / vv
         r_ref = _mx(xp, -cap, _mn(xp, cap, self._bicycle(v, tan_d)))
@@ -614,7 +618,7 @@ class EvBatch:
         mt = self.motor_torque = _mx(xp, -motor_limit, _mn(xp, motor_limit, mt))
         delivered = xp.where(mt > 0, mt * self.motor_factor, mt)
         # traction control
-        tc_on = sv & p["tc_enabled"] & (delivered > 0)
+        tc_on = sv & p["tc_enabled"] & (delivered > 0) & ~off
         spin = None
         for x, dr in zip(slip, self.driven):
             if dr:
@@ -654,7 +658,7 @@ class EvBatch:
             on = pressure > 1.0
             if self.driven[i]:
                 on = on | (mt < 0)
-            en = abs_on & on
+            en = abs_on & on & ~abs_off[i]
             dbg[f"abs_release_{i}"] = en & (lock > p["abs_slip_release"])
             dbg[f"abs_reapply_{i}"] = en & (lock < p["abs_slip_reapply"]) & (self.abs_f[i] < 1.0)
             self.abs_f[i] = _modulate(xp, self.abs_f[i], lock, en, p["abs_slip_release"],

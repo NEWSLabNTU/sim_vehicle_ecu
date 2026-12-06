@@ -134,13 +134,27 @@ def axle_load_share(c, front_share, accel):
     return front if front_share >= 1.0 else 1.0 - front
 
 
+class Degraded(NamedTuple):
+    """The brake module's degraded mode on a sensor fault (scensim #198), as its warning lamps
+    show it: traction control off (no yaw-rate and acceleration sensor, or a wheel speed
+    missing), and ABS off per wheel whose speed sensor is missing (base braking there)."""
+
+    tc_off: bool = False
+    abs_off: tuple = (False,) * 4
+
+
+NOT_DEGRADED = Degraded()
+
+
 class Powertrain:
-    """The interface: `torques(req, speed, dt, wheels=None, esc=None, accel=None) -> Torques`.
+    """The interface: `torques(req, speed, dt, wheels=None, esc=None, accel=None,
+    degraded=None) -> Torques`.
     `speed` is the car's forward speed (m/s), `wheels` the four `Wheel`s (None: none known yet),
     `esc` the stability control's request (`sim_vehicle_ecu.esc`), which only `ev` acts on:
     `ideal` has no brake hydraulics or ABS to put it through; `accel` the acceleration sensor's
     longitudinal reading (m/s^2; None: none yet), which `ev`'s regen slip control takes the
-    axle loads and a runaway wheel's deficit from."""
+    axle loads and a runaway wheel's deficit from; `degraded` a `Degraded` (None: none), which
+    only `ev` acts on."""
 
     name = ""
 
@@ -148,7 +162,7 @@ class Powertrain:
         self.c = calibration
 
     def torques(self, req, speed, dt, wheels=None, esc=None,
-                accel=None):  # pragma: no cover - interface
+                accel=None, degraded=None):  # pragma: no cover - interface
         raise NotImplementedError
 
     def reset(self):
@@ -167,7 +181,7 @@ def _direction(req):
 class IdealPowertrain(Powertrain):
     name = "ideal"
 
-    def torques(self, req, speed, dt, wheels=None, esc=None, accel=None):
+    def torques(self, req, speed, dt, wheels=None, esc=None, accel=None, degraded=None):
         c = self.c
         r = c.wheel_radius
         if _holding(req, speed):
@@ -252,11 +266,12 @@ class EvPowertrain(Powertrain):
             wheel = speed / self.c.wheel_radius
         return wheel * self.c.gear_ratio
 
-    def torques(self, req, speed, dt, wheels=None, esc=None, accel=None):
+    def torques(self, req, speed, dt, wheels=None, esc=None, accel=None, degraded=None):
         """`esc`: a `sim_vehicle_ecu.esc.EscOut` of this step, its brake added to each wheel's
         ahead of ABS and its factor on the motor's torque; `accel`: the longitudinal
         acceleration sensor's reading."""
         c = self.c
+        degraded = degraded or NOT_DEGRADED
         r, ratio = c.wheel_radius, c.gear_ratio
         direction = _direction(req)
         omega = self.motor_speed(speed, wheels)
@@ -322,7 +337,7 @@ class EvPowertrain(Powertrain):
         if esc is not None and delivered > 0:
             delivered *= esc.motor_factor
         # Traction control: a driven wheel spinning past its slip limit cuts motor torque.
-        if wheels and c.tc_enabled and delivered > 0:
+        if wheels and c.tc_enabled and delivered > 0 and not degraded.tc_off:
             spin = max(direction * w.slip for w, d in zip(wheels, self.driven) if d)
             delivered *= self.tc.step(spin, dt)
         else:
@@ -356,7 +371,8 @@ class EvPowertrain(Powertrain):
             pressure = self.pressure[0 if IS_FRONT[i] else 1] + (esc.brake[i] if esc else 0.0)
             lock = -direction * wheels[i].slip if wheels else 0.0
             braking = pressure > 1.0 or (self.driven[i] and self.motor_torque < 0)
-            factor = self.abs[i].step(lock, dt, enabled=abs_on and braking)
+            factor = self.abs[i].step(lock, dt,
+                                      enabled=abs_on and braking and not degraded.abs_off[i])
             brake.append(min(pressure * factor, c.max_brake_torque))
         self.debug = {"motor_torque": self.motor_torque, "delivered": delivered,
                       "motor_limit": limit, "omega": omega, "regen_force": regen_force,

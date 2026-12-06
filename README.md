@@ -42,7 +42,7 @@ act.tire_angle         # the steering actuator's bicycle tire angle, rad
 ecu.reset()            # a spawn or a teleport
 ```
 
-`Sensors` is None before the car has a reading (its first physics step). One sensor may be missing on its own, as in a sensor fault: a wheel speed of None, or `yaw_rate`, `accel_x` and `accel_y` None together. The ECU then leaves it out of its estimates; the batch form carries it as `valid_wheels` [N, 4] and `valid_imu` [N] (`batch.py`). `spec.doc` is a
+`Sensors` is None before the car has a reading (its first physics step). One sensor may be missing on its own, as in a sensor fault: a wheel speed of None, or `yaw_rate`, `accel_x` and `accel_y` None together. The ECU then leaves it out of its estimates and runs the degraded mode a production brake module falls back to: without the yaw-rate and acceleration sensor, ESC and traction control are off and ABS works on the wheel speeds; without a wheel's speed, ABS is off on that wheel's channel and ESC and traction control are off. `Ecu.debug["degraded"]` (and the batch's `degraded_*` debug masks) record it. The batch form carries a missing channel as `valid_wheels` [N, 4] and `valid_imu` [N] (`batch.py`). `spec.doc` is a
 loaded [sim_vehicle_spec](https://github.com/NEWSLabNTU/sim_vehicle_spec) spec's document
 (version 2); `Calibration.from_spec` reads its `geometry`, `inertia`, `wheels`, `tires`,
 `brakes` (with `abs`, and `esc` when there is one), `powertrain` (with `traction_control` and `differential`),
