@@ -234,3 +234,97 @@ def test_no_fault_is_bit_identical_to_no_faults_argument(powertrain):
 def E_MODEL3():
     from test_calibration import MODEL3
     return MODEL3
+
+
+# --- the brake module's degraded answer (design section 2, as #198's) ---------------------------
+
+NONE_OFF = {"esc_off": False, "tc_off": False, "abs_off": (False,) * 4, "brake_loss": False,
+            "drive_loss": False, "drive_stuck": False, "steer_fault": False}
+
+
+class Braking:
+    """test_ecu.py's DegradedTest car: ESC on, braking in a turn at 20 m/s, wheel 2 locking
+    (ABS's to release), the ESC braking the outer front."""
+
+    def __init__(self):
+        self.c = Calibration(esc_enabled=True, steer_rate_limit=1.0)
+        self.w = 20.0 / self.c.wheel_radius
+        self.ecu = Ecu(self.c, estimator=Given(Estimate(
+            20.0, tuple(pt.Wheel(self.w, s) for s in (0.0, 0.0, -0.3, 0.0)), -0.12, 0.4)))
+        self.req = Request(acceleration=-2.0, velocity=10.0, tire_angle=0.05)
+
+    def run(self, f=None, sensors=None, steps=40):
+        sensors = sensors or Sensors((self.w,) * 4, 0.6, 0.0, 0.0)
+        act = None
+        for _ in range(steps):
+            act = self.ecu.step(self.req, sensors, DT, faults=f)
+        return act
+
+
+def test_no_fault_is_no_degraded_mode():
+    car = Braking()
+    act = car.run(faults())
+    assert act.brake[1] > act.brake[0]                       # the ESC acts
+    assert car.ecu.debug["degraded"] == NONE_OFF
+
+
+def test_brake_loss_turns_esc_off_and_keeps_abs_on_the_healthy_channels():
+    car = Braking()
+    act = car.run(faults(brake_factor=(1.0, 0.5, 1.0, 1.0)))
+    assert car.ecu.esc.brake == [0.0] * 4                    # ESC off
+    assert act.brake[1] == pytest.approx(0.5 * act.brake[0])  # no ESC brake on the outer front
+    assert car.ecu.powertrain.abs[2].factor < 1.0             # ABS still on wheel 2
+    assert car.ecu.debug["degraded"] == {**NONE_OFF, "esc_off": True, "brake_loss": True}
+
+
+@pytest.mark.parametrize("f, key", [({"drive_factor": 0.5}, "drive_loss"),
+                                    ({"drive_hold": True}, "drive_stuck")])
+def test_a_drive_fault_turns_tc_off_and_keeps_esc(f, key):
+    car = Braking()
+    act = car.run(faults(**f))
+    assert act.brake[1] > act.brake[0]                       # the ESC still brakes
+    assert car.ecu.debug["degraded"] == {**NONE_OFF, "tc_off": True, key: True}
+
+
+@pytest.mark.parametrize("f, key", [({"drive_factor": 0.5}, "drive_loss"),
+                                    ({"drive_hold": True}, "drive_stuck")])
+def test_traction_control_is_off_on_a_drive_fault(f, key):
+    c = Calibration()
+    w = 5.0 / c.wheel_radius
+    ecu = Ecu(c, estimator=Given(Estimate(
+        5.0, tuple(pt.Wheel(w, s) for s in (0.0, 0.0, 0.5, 0.5)), 0.0, 1.0)))
+    req = Request(acceleration=3.0, velocity=20.0)
+    for _ in range(30):
+        ecu.step(req, Sensors((w,) * 4, 0.0, 0.0, 0.0), DT)
+    assert ecu.powertrain.tc.factor < 1.0                     # TC cuts, healthy
+    ecu.reset()
+    for _ in range(30):
+        ecu.step(req, Sensors((w,) * 4, 0.0, 0.0, 0.0), DT, faults=faults(**f))
+    assert ecu.powertrain.tc.factor == 1.0
+    assert ecu.debug["degraded"]["tc_off"] and ecu.debug["degraded"][key]
+
+
+@pytest.mark.parametrize("f", [{"steer_hold": True}, {"steer_rate_factor": 0.5}])
+def test_a_steering_fault_turns_nothing_off(f):
+    car = Braking()
+    act = car.run(faults(**f))
+    assert act.brake[1] > act.brake[0]
+    assert car.ecu.powertrain.abs[2].factor < 1.0
+    assert car.ecu.debug["degraded"] == {**NONE_OFF, "steer_fault": True}
+
+
+def test_a_drive_fault_with_a_wheel_sensor_missing():
+    car = Braking()
+    car.run(faults(drive_factor=0.2), Sensors((car.w, car.w, None, car.w), 0.6, 0.0, 0.0))
+    assert car.ecu.powertrain.abs[2].factor == 1.0             # base braking on wheel 2
+    assert car.ecu.debug["degraded"] == {**NONE_OFF, "esc_off": True, "tc_off": True,
+                                         "abs_off": (False, False, True, False),
+                                         "drive_loss": True}
+
+
+def test_a_brake_loss_without_the_imu():
+    car = Braking()
+    car.run(faults(brake_factor=(1.0, 1.0, 0.0, 1.0), steer_hold=True),
+            Sensors((car.w,) * 4, None, None, None))
+    assert car.ecu.debug["degraded"] == {**NONE_OFF, "esc_off": True, "tc_off": True,
+                                         "brake_loss": True, "steer_fault": True}

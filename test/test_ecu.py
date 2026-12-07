@@ -9,6 +9,9 @@ from sim_vehicle_ecu.esc import Esc
 from sim_vehicle_ecu.estimator import Estimate
 
 DT = 1 / 60
+# scensim #196: Ecu.debug["degraded"]'s actuator-fault keys, none of them on
+NO_ACTUATOR_FAULT = {"brake_loss": False, "drive_loss": False, "drive_stuck": False,
+                     "steer_fault": False}
 
 
 class Given:
@@ -148,7 +151,8 @@ class DegradedTest(unittest.TestCase):
         self.assertGreater(act.brake[1], act.brake[0])          # the ESC acts
         self.assertLess(self.ecu.powertrain.abs[2].factor, 1.0)  # ABS on wheel 2
         self.assertEqual(self.ecu.debug["degraded"],
-                         {"esc_off": False, "tc_off": False, "abs_off": (False,) * 4})
+                         {"esc_off": False, "tc_off": False, "abs_off": (False,) * 4,
+                          **NO_ACTUATOR_FAULT})
 
     def test_no_imu_turns_esc_and_tc_off_and_keeps_abs(self):
         act = self.run_with(Sensors((self.w,) * 4, None, None, None))
@@ -156,14 +160,16 @@ class DegradedTest(unittest.TestCase):
         self.assertEqual(self.ecu.esc.brake, [0.0] * 4)
         self.assertLess(self.ecu.powertrain.abs[2].factor, 1.0)  # ABS still on wheel 2
         self.assertEqual(self.ecu.debug["degraded"],
-                         {"esc_off": True, "tc_off": True, "abs_off": (False,) * 4})
+                         {"esc_off": True, "tc_off": True, "abs_off": (False,) * 4,
+                          **NO_ACTUATOR_FAULT})
 
     def test_a_missing_wheel_turns_its_abs_channel_off_and_esc_and_tc(self):
         act = self.run_with(Sensors((self.w, self.w, None, self.w), 0.6, 0.0, 0.0))
         self.assertEqual(self.ecu.powertrain.abs[2].factor, 1.0)  # base braking on wheel 2
         self.assertEqual(act.brake[0], act.brake[1])
         self.assertEqual(self.ecu.debug["degraded"],
-                         {"esc_off": True, "tc_off": True, "abs_off": (False, False, True, False)})
+                         {"esc_off": True, "tc_off": True, "abs_off": (False, False, True, False),
+                          **NO_ACTUATOR_FAULT})
 
     def test_traction_control_is_off_without_the_imu(self):
         c = Calibration()
