@@ -52,6 +52,23 @@ Tesla Model 3 RWD's on CARLA 0.9.16's body, so `Calibration()` is that car. A sp
 `from_spec` refuses the spec's own document, since the wheel radius and the reduction are the
 body's.
 
+An actuator fault (scensim #196) goes in beside the sensors:
+`ecu.step(request, sensors, dt, faults=ActuatorFaults(...))`, None or left out for none. Each
+acts where its actuator is modelled: `drive_factor` in [0, 1] scales the drive unit's delivered
+torque, drive and regen (`drive_loss`); `drive_hold` holds the drive request's acceleration at
+its value at the first held step, released at the first step off, while the friction brakes
+follow the live request with no regen (`drive_stuck`, a stuck accelerator); `brake_factor`, per
+wheel in [0, 1], scales that wheel's friction brake (`brake_loss`, an axle circuit is both its
+wheels); `steer_hold` holds the tire angle at its value at onset (`steer_stuck`);
+`steer_rate_factor` in (0, 1] scales the steering's rate limit (`steer_assist_loss`: the
+steering tracks an angle and has no torque model, so a lost assist is a slower actuator). A
+value out of range or not finite is refused by name. The degraded mode follows the sensor
+faults' rule, a function off whose actuator it lacks (our choice, not taken from a real
+module): a brake circuit lost turns ESC off and keeps ABS on the healthy channels, a drive fault
+turns traction control off and keeps ESC, a steering fault turns nothing off.
+`Ecu.debug["degraded"]` gains `brake_loss`, `drive_loss`, `drive_stuck` and `steer_fault`,
+combined with a sensor fault's.
+
 ## Your own control component
 
 A car may run its owner's model of its control component instead (scensim roadmap 091): a
@@ -174,6 +191,14 @@ b = batch.load_batch("ev", vehicle, params, seeds=[1, 2, 3])
 b.reset_batch(np.ones(3, bool))
 act = b.step_batch(commands, sensors, dt)   # dicts of arrays, slot first
 ```
+
+Actuator faults per slot: `b.step_batch(commands, sensors, dt, faults=...)`, a dict of
+`drive_factor` [N], `drive_hold` [N] bool, `brake_factor` [N, 4], `steer_hold` [N] bool and
+`steer_rate_factor` [N] (`batch.faults_to_batch` makes it from N `ActuatorFaults`); a key left
+out is no fault of that kind. Each slot's hold starts at its own first held step. `ev`'s batch
+equals the scalar `Ecu` per slot and reports `degraded_brake_loss`, `degraded_drive_loss`,
+`degraded_drive_stuck` and `degraded_steer_fault`; a `LoopBatch` hands each slot its
+`ActuatorFaults`.
 
 `params` is one dict for every slot, or a list of N dicts, one per slot (a sample varying the
 car, or a fit's candidate parameter sets). A LoopBatch builds instance i from dict i. A batch
