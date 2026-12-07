@@ -252,6 +252,7 @@ class EvBatch:
         s = self.front_share
         self.share_t = (xp.full(n, s), xp.full(n, 1 - s)) if 0.0 < s < 1.0 else None
         self.debug = {}
+        self._no_faults = None
         self._fresh()
 
     # --- state ------------------------------------------------------------------------------
@@ -280,6 +281,7 @@ class EvBatch:
         self.since_spin = xp.full(n, xp.inf)
         self.abs_event = f()
         self.wind = [z(), z()]
+        self.held_acc, self.held_on = z(), f()   # a stuck drive request (scensim #196)
 
     def reset_batch(self, mask):
         """Every controller and actuator of the slots in `mask` at rest (Ecu.reset)."""
@@ -373,16 +375,53 @@ class EvBatch:
 
     # --- the step ---------------------------------------------------------------------------
 
-    def step_batch(self, commands, sensors, dt):
+    def step_batch(self, commands, sensors, dt, faults=None):
+        """`faults` (scensim #196): the actuator faults per slot, sim_vehicle_ecu.batch's
+        faults dict (None: none); one host sync to check them when given."""
+        f = self._faults(faults)
         if self.xp.name == "numpy":
             import numpy as np
             with np.errstate(all="ignore"):   # both sides of every branch are computed
-                return self._step(commands, sensors, dt)
-        return self._step(commands, sensors, dt)
+                return self._step(commands, sensors, dt, f)
+        return self._step(commands, sensors, dt, f)
 
-    def _step(self, commands, sensors, dt):
+    def _faults(self, faults):
+        """(drive_factor, drive_hold, brake_factor [N, 4], steer_hold, steer_rate_factor) on
+        the batch's device; a factor out of range or not finite is a ValueError naming it."""
+        xp, n = self.xp, self.n
+        if self._no_faults is None:
+            self._no_faults = {"drive_factor": xp.ones(n), "drive_hold": xp.zeros(n, xp.bool),
+                               "brake_factor": xp.ones((n, 4)),
+                               "steer_hold": xp.zeros(n, xp.bool),
+                               "steer_rate_factor": xp.ones(n)}
+        out = dict(self._no_faults)
+        if faults is None:
+            return out
+        from .batch import FAULT_FIELDS, BatchError
+        unknown = sorted(set(faults) - set(FAULT_FIELDS))
+        if unknown:
+            raise BatchError(f"faults: unknown keys {unknown} (known: {', '.join(FAULT_FIELDS)})")
+        for k, v in faults.items():
+            hold = k in ("drive_hold", "steer_hold")
+            a = xp.asarray(v, xp.bool if hold else xp.float64)
+            want = (n, 4) if k == "brake_factor" else (n,)
+            if tuple(a.shape) != want:
+                raise BatchError(f"faults: {k}: shape {tuple(a.shape)}, not {want}")
+            if not hold:
+                low = (a > 0.0) if k == "steer_rate_factor" else (a >= 0.0)
+                bad = ~(low & (a <= 1.0))     # NaN fails both
+                if xp.any(bad):
+                    slot = xp.nonzero(bad if k != "brake_factor" else bad.any(1))[0]
+                    span = "(0, 1]" if k == "steer_rate_factor" else "[0, 1]"
+                    raise ValueError(f"faults: {k} in slot {slot}: not in {span}")
+            out[k] = a
+        return out
+
+    def _step(self, commands, sensors, dt, faults):
         xp, p, n = self.xp, self.p, self.n
         dt = float(dt)
+        df, dh, bf = faults["drive_factor"], faults["drive_hold"], faults["brake_factor"]
+        sh, srf = faults["steer_hold"], faults["steer_rate_factor"]
         lag = self.lag_now = self.lags(dt)
         dbg = self.debug = {}
         f64 = xp.float64
@@ -407,16 +446,21 @@ class EvBatch:
         ax = xp.where(ak, xp.asarray(sensors["accel_x"], f64), 0.0)
         ay = xp.where(ak, xp.asarray(sensors["accel_y"], f64), 0.0)
 
-        # 1. the power steering (actuators.steer)
+        # 1. the power steering (actuators.steer), its rate limit scaled by steer_assist_loss
+        # and its angle held by steer_stuck (Ecu.step)
         limit = p["max_steer_angle"]
         cur = self.tire_angle
         target = _mx(xp, -limit, _mn(xp, limit, angle_req))
         target = xp.where(p["steer_time_constant"] > 0, cur + (target - cur) * lag["steer"],
                           target)
-        step = p["steer_rate_limit"] * dt
-        target = xp.where(p["steer_rate_limit"] > 0,
-                          _mx(xp, cur - step, _mn(xp, cur + step, target)), target)
+        rate = p["steer_rate_limit"] * srf
+        step = rate * dt
+        target = xp.where(rate > 0, _mx(xp, cur - step, _mn(xp, cur + step, target)), target)
+        target = xp.where(sh, cur, target)
         d = self.tire_angle = target
+        # drive_stuck: the drive request held at its value at the slot's first held step
+        self.held_acc = xp.where(dh & ~self.held_on, acc, self.held_acc)
+        self.held_on = dh
         sin_d, cos_d = xpmod.sin_cos(xp, d)
         tan_d = sin_d / cos_d
 
@@ -525,11 +569,19 @@ class EvBatch:
         # wheel, ABS off on a missing wheel's channel
         off = sv & ~(ak & wk[0] & wk[1] & wk[2] & wk[3])
         abs_off = [sv & ~k_ for k_ in wk]
-        dbg.update(degraded_esc_off=off, degraded_tc_off=off,
-                   **{f"degraded_abs_off_{i}": abs_off[i] for i in range(4)})
+        # and on an actuator fault (scensim #196): a brake circuit lost turns ESC off, a drive
+        # fault traction control
+        brake_loss = (bf[:, 0] < 1.0) | (bf[:, 1] < 1.0) | (bf[:, 2] < 1.0) | (bf[:, 3] < 1.0)
+        drive_loss = df < 1.0
+        esc_off = off | brake_loss
+        tc_off = off | drive_loss | dh
+        dbg.update(degraded_esc_off=esc_off, degraded_tc_off=tc_off,
+                   **{f"degraded_abs_off_{i}": abs_off[i] for i in range(4)},
+                   degraded_brake_loss=brake_loss, degraded_drive_loss=drive_loss,
+                   degraded_drive_stuck=dh, degraded_steer_fault=sh | (srf < 1.0))
 
         # 4. the stability control (esc.Esc.step)
-        esc_on = p["esc_enabled"] & (xp.abs(v) >= p["esc_min_speed"]) & ~off
+        esc_on = p["esc_enabled"] & (xp.abs(v) >= p["esc_min_speed"]) & ~esc_off
         vv = _mx(xp, xp.abs(v), 0.1)
         cap = p["esc_target_margin"] * mu * G / vv
         r_ref = _mx(xp, -cap, _mn(xp, cap, self._bicycle(v, tan_d)))
@@ -586,14 +638,16 @@ class EvBatch:
         regen_force = _mn(xp, brake_force, available * ratio / r)
         decel = _mn(xp, -acc, p["mu_g"])
         own = self._regen_share(brake_force, decel)
-        excess = braking & (regen_force > own)
+        # a stuck drive request: no regen, the friction brakes take the braking (powertrain.py)
+        excess = braking & ~dh & (regen_force > own)
         cap = (p["grip_share"] * self.axle_mu * self._axle_load_share(ax) * p["mass"] * G)
         top = _mx(xp, cap, own)
-        capping = braking & self.axle_known & ak & (regen_force > top)
+        capping = braking & ~dh & self.axle_known & ak & (regen_force > top)
         regen_force = xp.where(capping, top, regen_force)
         capped_now = capping
         cut = (regen_force > own) & (self.rsc_f < 1.0)
         regen_force = xp.where(cut, own + (regen_force - own) * self.rsc_f, regen_force)
+        regen_force = xp.where(dh, 0.0, regen_force)
         request_brake = -regen_force * r / ratio
         # the friction brakes lead the fade (powertrain.py's, scensim issue 222)
         lead = p["regen_blend_lead"]
@@ -603,6 +657,11 @@ class EvBatch:
         split = xp.where(leading, regen_force * ahead / xp.where(leading, now, 1.0), regen_force)
         split_f, split_r = self._split_friction(brake_force, split, decel)
         request = xp.where(idle, 0.0, xp.where(pushing, request_push, request_brake))
+        # drive_stuck: the motor's request from the held acceleration, drive only
+        held_push = (p["mass_ff"] * self.held_acc - self._road_load(direction * v)
+                     + p["damp4"] * (direction * v) / p["r2"])
+        request_held = xp.where(held_push >= 0, _mn(xp, held_push * r / ratio, motor_limit), 0.0)
+        request = xp.where(dh & ~neutral & ~park, request_held, request)
         hold_t = p["hold_brake_torque"]
         fric_f = xp.where(hold, hold_t, xp.where(braking, split_f, 0.0))
         fric_r = xp.where(hold, hold_t, xp.where(braking, split_r, 0.0))
@@ -616,9 +675,10 @@ class EvBatch:
         mt = xp.where(p["motor_time_constant"] > 0,
                       motor_prev + (request - motor_prev) * lag["motor"], request)
         mt = self.motor_torque = _mx(xp, -motor_limit, _mn(xp, motor_limit, mt))
-        delivered = xp.where(mt > 0, mt * self.motor_factor, mt)
+        delivered = mt * df     # drive_loss: drive and regen
+        delivered = xp.where(delivered > 0, delivered * self.motor_factor, delivered)
         # traction control
-        tc_on = sv & p["tc_enabled"] & (delivered > 0) & ~off
+        tc_on = sv & p["tc_enabled"] & (delivered > 0) & ~tc_off
         spin = None
         for x, dr in zip(slip, self.driven):
             if dr:
@@ -653,7 +713,7 @@ class EvBatch:
         brake = []
         last_braking = xp.zeros(n, xp.bool)
         for i in range(4):
-            pressure = self.pressure[0 if i < 2 else 1] + self.esc_brake[i]
+            pressure = (self.pressure[0 if i < 2 else 1] + self.esc_brake[i]) * bf[:, i]
             lock = xp.where(sv, -direction * slip[i], 0.0)
             on = pressure > 1.0
             if self.driven[i]:
@@ -816,7 +876,8 @@ class EvBatch:
 _STATE = ("tire_angle", "has_last", "last_braking", "speed", "started", "sideslip", "friction",
           "motor_factor", "motor_torque", "tc_f", "rsc_f", "axle_mu", "axle_known",
           "mu_measured", "mu_known", "slip_event", "regen_capped", "regen_excess",
-          "spins_known", "last_slower", "slower_known", "since_spin", "abs_event")
+          "spins_known", "last_slower", "slower_known", "since_spin", "abs_event",
+          "held_acc", "held_on")
 # and its per-wheel and per-axle lists
 _LISTS = ("esc_brake", "pressure", "abs_f", "last_spins", "wind")
 

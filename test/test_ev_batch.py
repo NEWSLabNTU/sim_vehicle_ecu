@@ -306,7 +306,7 @@ def test_the_batch_reports_the_scalar_cars_degraded_mode():
         b.step_batch(B.commands_to_batch("autoware", reqs), B.sensors_to_batch(sens), dt)
         for i, (c, q, s) in enumerate(zip(cars, reqs, sens)):
             c.step(q, s, dt)
-            d = c.debug["degraded"]
+            d = {k: c.debug["degraded"][k] for k in ("esc_off", "tc_off", "abs_off")}
             got = {"esc_off": bool(b.debug["degraded_esc_off"][i]),
                    "tc_off": bool(b.debug["degraded_tc_off"][i]),
                    "abs_off": tuple(bool(b.debug[f"degraded_abs_off_{j}"][i]) for j in range(4))}
@@ -438,3 +438,25 @@ def test_the_batch_refuses_a_fault_out_of_range_by_name(key, value):
 def Ecu_component():
     from sim_vehicle_ecu import component as comp
     return comp.Ev(MODEL3)
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_torch_equals_numpy_bit_for_bit_with_actuator_faults(device):
+    torch = _torch()
+    n = 16
+    params, runs, faults = _faulted_runs(n, 600, seed=31, steer=True)
+    per = [{**E.CONFIGS["rear_open"], **p} for p in params]
+    a = B.load_batch("ev", MODEL3, per, list(range(n)))
+    t = B.load_batch("ev", MODEL3, per, list(range(n)), array_api="torch", device=device)
+    a.reset_batch(np.ones(n, bool))
+    t.reset_batch(torch.ones(n, dtype=torch.bool, device=device))
+    for (reqs, sens, resets, dt), fk in zip(runs, faults):
+        if resets.any():
+            a.reset_batch(resets)
+            t.reset_batch(torch.as_tensor(resets, device=device))
+        c, s, f = (B.commands_to_batch("autoware", reqs), B.sensors_to_batch(sens),
+                   B.faults_to_batch(fk))
+        x = a.step_batch(c, s, dt, faults=f)
+        y = t.step_batch(_to(c, device), _to(s, device), dt, faults=_to(f, device))
+        for k in ("drive", "brake", "tire_angle"):
+            assert _bits_t(x[k]) == _bits_t(y[k]), k

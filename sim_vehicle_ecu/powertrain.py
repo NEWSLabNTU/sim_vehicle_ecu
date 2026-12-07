@@ -49,7 +49,7 @@ from typing import NamedTuple
 from .actuators import DeadTime, lag, motor_limit
 from .brake import SlipModulator
 from .calibration import G
-from .signals import GEAR_NEUTRAL, GEAR_PARK, GEAR_REVERSE, IS_FRONT
+from .signals import GEAR_NEUTRAL, GEAR_PARK, GEAR_REVERSE, IS_FRONT, NO_FAULTS
 
 MODELS = ("ideal", "physx", "ev", "fmu", "component")
 DRIVE_AXLES = ("rear", "front", "all")
@@ -148,21 +148,23 @@ NOT_DEGRADED = Degraded()
 
 class Powertrain:
     """The interface: `torques(req, speed, dt, wheels=None, esc=None, accel=None,
-    degraded=None) -> Torques`.
+    degraded=None, faults=None, held=None) -> Torques`.
     `speed` is the car's forward speed (m/s), `wheels` the four `Wheel`s (None: none known yet),
     `esc` the stability control's request (`sim_vehicle_ecu.esc`), which only `ev` acts on:
     `ideal` has no brake hydraulics or ABS to put it through; `accel` the acceleration sensor's
     longitudinal reading (m/s^2; None: none yet), which `ev`'s regen slip control takes the
     axle loads and a runaway wheel's deficit from; `degraded` a `Degraded` (None: none), which
-    only `ev` acts on."""
+    only `ev` acts on; `faults` the `signals.ActuatorFaults` in force (scensim #196; None: none)
+    and `held` the acceleration a stuck drive request holds (None: not held), which each acts on
+    where it models the actuator."""
 
     name = ""
 
     def __init__(self, calibration):
         self.c = calibration
 
-    def torques(self, req, speed, dt, wheels=None, esc=None,
-                accel=None, degraded=None):  # pragma: no cover - interface
+    def torques(self, req, speed, dt, wheels=None, esc=None, accel=None, degraded=None,
+                faults=None, held=None):  # pragma: no cover - interface
         raise NotImplementedError
 
     def reset(self):
@@ -181,7 +183,24 @@ def _direction(req):
 class IdealPowertrain(Powertrain):
     name = "ideal"
 
-    def torques(self, req, speed, dt, wheels=None, esc=None, accel=None, degraded=None):
+    def torques(self, req, speed, dt, wheels=None, esc=None, accel=None, degraded=None,
+                faults=None, held=None):
+        t = self._torques(req, speed)
+        if faults is None:
+            return t
+        drive = t.drive
+        if held is not None and req.gear not in (GEAR_NEUTRAL, GEAR_PARK):
+            # drive_stuck: the drive from the held request, the brakes from the live one
+            c = self.c
+            direction = _direction(req)
+            push = feedforward(c, held, direction * speed)
+            d = (direction * min(c.max_drive_torque, push * c.wheel_radius / 4) if push >= 0
+                 else 0.0)
+            drive = (d,) * 4
+        return Torques(tuple(d * faults.drive_factor for d in drive),
+                       tuple(b * k for b, k in zip(t.brake, faults.brake_factor)))
+
+    def _torques(self, req, speed):
         c = self.c
         r = c.wheel_radius
         if _holding(req, speed):
@@ -266,12 +285,18 @@ class EvPowertrain(Powertrain):
             wheel = speed / self.c.wheel_radius
         return wheel * self.c.gear_ratio
 
-    def torques(self, req, speed, dt, wheels=None, esc=None, accel=None, degraded=None):
+    def torques(self, req, speed, dt, wheels=None, esc=None, accel=None, degraded=None,
+                faults=None, held=None):
         """`esc`: a `sim_vehicle_ecu.esc.EscOut` of this step, its brake added to each wheel's
         ahead of ABS and its factor on the motor's torque; `accel`: the longitudinal
-        acceleration sensor's reading."""
+        acceleration sensor's reading; `faults` and `held` (scensim #196): the drive unit's
+        delivered torque (drive and regen) scaled by `drive_factor`, after its lag and envelope;
+        the motor's request from `held` while the drive request is stuck, the friction brakes
+        then taking all the live request's braking (no regen); each wheel's friction brake
+        scaled by its `brake_factor`, ahead of ABS and the torque clamp."""
         c = self.c
         degraded = degraded or NOT_DEGRADED
+        faults = faults or NO_FAULTS
         r, ratio = c.wheel_radius, c.gear_ratio
         direction = _direction(req)
         omega = self.motor_speed(speed, wheels)
@@ -292,6 +317,15 @@ class EvPowertrain(Powertrain):
             if push >= 0:
                 self.abs_event = False
                 request = min(push * r / ratio, motor_limit(c, omega))
+            elif held is not None:
+                # a stuck drive request: the motor follows it (below), so no regen; the
+                # friction brakes take the live request's braking
+                brake = -push
+                if any(m.active for m in self.abs):
+                    self.abs_event = True
+                decel = min(-req.acceleration, c.tire_friction * G)
+                friction = self.split_friction(brake, 0.0, decel)
+                request = 0.0
             else:
                 brake = -push
                 # Regeneration first, unless ABS has worked a wheel in this stop: the brake
@@ -329,11 +363,17 @@ class EvPowertrain(Powertrain):
                     if now > 0.0:
                         split = regen_force * fade(c, max(0.0, abs(speed) - decel * lead)) / now
                 friction = self.split_friction(brake, split, decel)
+        if held is not None and req.gear not in (GEAR_NEUTRAL, GEAR_PARK):
+            # drive_stuck: the motor's request from the held acceleration, drive only
+            held_push = feedforward(c, held, direction * speed)
+            request = (min(held_push * r / ratio, motor_limit(c, omega)) if held_push >= 0
+                       else 0.0)
         # The motor: the inverter's torque lag, within the envelope at the present speed.
         limit = motor_limit(c, omega)
         self.motor_torque = lag(self.motor_torque, request, dt, c.motor_time_constant)
         self.motor_torque = max(-limit, min(limit, self.motor_torque))
-        delivered = self.motor_torque
+        # drive_loss: the share of its torque the drive unit delivers, drive and regen
+        delivered = self.motor_torque * faults.drive_factor
         if esc is not None and delivered > 0:
             delivered *= esc.motor_factor
         # Traction control: a driven wheel spinning past its slip limit cuts motor torque.
@@ -369,6 +409,7 @@ class EvPowertrain(Powertrain):
         brake = []
         for i in range(4):
             pressure = self.pressure[0 if IS_FRONT[i] else 1] + (esc.brake[i] if esc else 0.0)
+            pressure *= faults.brake_factor[i]  # brake_loss: what this wheel's circuit has
             lock = -direction * wheels[i].slip if wheels else 0.0
             braking = pressure > 1.0 or (self.driven[i] and self.motor_torque < 0)
             factor = self.abs[i].step(lock, dt,
