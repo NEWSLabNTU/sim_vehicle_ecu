@@ -106,10 +106,12 @@ class EcuComponent:
     def reset(self):
         self.ecu.reset()
 
-    def step(self, command, sensors, dt):
+    def step(self, command, sensors, dt, faults=None):
+        """`faults`: the `signals.ActuatorFaults` in force this step (scensim #196), None: none."""
         # autoware's command is None before the first (the contract above): the car's default
         # request, standing in drive, as the batch forms take it (scensim issue 107)
-        return self.ecu.step(command if command is not None else Request(), sensors, dt)
+        return self.ecu.step(command if command is not None else Request(), sensors, dt,
+                             faults=faults)
 
 
 class Ideal(EcuComponent):

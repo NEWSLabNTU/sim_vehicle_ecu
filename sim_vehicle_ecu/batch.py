@@ -19,6 +19,10 @@ The arrays are the scalar NamedTuples' fields, struct of arrays, slot first:
   names only, and truth_valid {name: [N]}: False where that slot's reading lacks the name (the
   scalar form's truth dict without it), its values then zeros that are not a reading}.
 - actuation: {drive [N, 4], brake [N, 4], tire_angle [N], telemetry {key: [N]} (optional)}.
+- faults (scensim #196; `step_batch(..., faults=None)`, a component that takes them: `ev`,
+  `ideal`): {drive_factor [N], drive_hold [N] bool, brake_factor [N, 4], steer_hold [N] bool,
+  steer_rate_factor [N]}, slot i's `signals.ActuatorFaults`; a key left out: no fault of that
+  kind in any slot. A factor out of range or not finite is a ValueError naming the key.
 - `dt` is one float: one world step for every slot. Slot i's seed is `seeds[i]`, the seed a
   single component for that car would get.
 
@@ -115,6 +119,44 @@ def batch_to_commands(kind, arrays):
                 v = float(v)
             kw[f] = v
         out.append(cls(**kw))
+    return out
+
+
+FAULT_FIELDS = ("drive_factor", "drive_hold", "brake_factor", "steer_hold", "steer_rate_factor")
+
+
+def faults_to_batch(faults):
+    """A list of scalar `ActuatorFaults` (None: none) as the batch's faults dict (scensim #196)."""
+    fs = [f if f is not None else signals.NO_FAULTS for f in faults]
+    return {"drive_factor": np.array([f.drive_factor for f in fs], DTYPE),
+            "drive_hold": np.array([f.drive_hold for f in fs], bool),
+            "brake_factor": np.array([f.brake_factor for f in fs], DTYPE).reshape(len(fs), 4),
+            "steer_hold": np.array([f.steer_hold for f in fs], bool),
+            "steer_rate_factor": np.array([f.steer_rate_factor for f in fs], DTYPE)}
+
+
+def batch_to_faults(arrays, n):
+    """The batch's faults dict as N scalar `ActuatorFaults` (a ValueError names a key out of
+    range); a key left out is no fault of that kind."""
+    unknown = sorted(set(arrays) - set(FAULT_FIELDS))
+    if unknown:
+        raise BatchError(f"faults: unknown keys {unknown} (known: {', '.join(FAULT_FIELDS)})")
+    a = {k: np.asarray(v) for k, v in arrays.items()}
+    for k, v in a.items():
+        want = (n, 4) if k == "brake_factor" else (n,)
+        if v.shape != want:
+            raise BatchError(f"faults: {k}: shape {v.shape}, not {want}")
+    out = []
+    for i in range(n):
+        kw = {}
+        for k, v in a.items():
+            if k == "brake_factor":
+                kw[k] = tuple(float(x) for x in v[i])
+            elif k in ("drive_hold", "steer_hold"):
+                kw[k] = bool(v[i])
+            else:
+                kw[k] = float(v[i])
+        out.append(signals.ActuatorFaults(**kw))
     return out
 
 
@@ -297,11 +339,19 @@ class LoopBatch:
             if m:
                 c.reset()
 
-    def step_batch(self, commands, sensors, dt):
+    def step_batch(self, commands, sensors, dt, faults=None):
+        """`faults` (scensim #196): the batch's faults dict, each slot's handed to its
+        component's `step` as `faults=` (None: the argument left out, as for a component that
+        takes none)."""
         cmds = batch_to_commands(self.commands, commands)
         sens = batch_to_sensors(sensors, self.truth)
-        acts = [comp.checked(c.step(cmd, s, dt), f"{self.loop_of} slot {i}")
-                for i, (c, cmd, s) in enumerate(zip(self.components, cmds, sens))]
+        if faults is None:
+            acts = [comp.checked(c.step(cmd, s, dt), f"{self.loop_of} slot {i}")
+                    for i, (c, cmd, s) in enumerate(zip(self.components, cmds, sens))]
+        else:
+            fs = batch_to_faults(faults, self.n)
+            acts = [comp.checked(c.step(cmd, s, dt, faults=f), f"{self.loop_of} slot {i}")
+                    for i, (c, cmd, s, f) in enumerate(zip(self.components, cmds, sens, fs))]
         return actuations_to_batch(acts)
 
 

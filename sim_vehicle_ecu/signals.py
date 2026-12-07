@@ -50,6 +50,82 @@ class Actuation(NamedTuple):
     telemetry: object = None
 
 
+
+class _ActuatorFaults(NamedTuple):
+    drive_factor: float = 1.0
+    drive_hold: bool = False
+    brake_factor: tuple = (1.0,) * 4
+    steer_hold: bool = False
+    steer_rate_factor: float = 1.0
+
+
+class ActuatorFaults(_ActuatorFaults):
+    """The actuator faults in force this step (scensim #196; scensim's
+    docs/design/actuator-faults.md), each where its actuator is modelled:
+
+    - `drive_factor` in [0, 1]: the share of its torque the drive unit delivers, drive and regen
+      (`drive_loss`; 1: none);
+    - `drive_hold`: the drive request holds the acceleration it had at the first step the hold is
+      on, until the first step it is off (`drive_stuck`, a stuck accelerator); the brakes follow
+      the live request;
+    - `brake_factor`, per wheel in [0, 1]: the share of its friction brake torque the wheel gets
+      (`brake_loss`; an axle circuit is both its wheels; 1: none);
+    - `steer_hold`: the tire angle holds its value at onset (`steer_stuck`);
+    - `steer_rate_factor` in (0, 1]: the steering's rate limit scaled (`steer_assist_loss`).
+
+    The default is no fault. A value out of range, not finite or of the wrong type is refused
+    with a ValueError naming the field."""
+
+    __slots__ = ()
+
+    def __new__(cls, drive_factor=1.0, drive_hold=False, brake_factor=(1.0,) * 4,
+                steer_hold=False, steer_rate_factor=1.0):
+        drive_factor = _factor("drive_factor", drive_factor, 0.0)
+        try:
+            brake = tuple(brake_factor)
+        except TypeError:
+            raise ValueError(f"brake_factor {brake_factor!r}: four factors (FL FR RL RR), "
+                             "not a sequence") from None
+        if len(brake) != 4:
+            raise ValueError(f"brake_factor {brake_factor!r}: four factors (FL FR RL RR), "
+                             f"not {len(brake)}")
+        brake = tuple(_factor("brake_factor", b, 0.0) for b in brake)
+        steer_rate_factor = _factor("steer_rate_factor", steer_rate_factor, None)
+        for name, v in (("drive_hold", drive_hold), ("steer_hold", steer_hold)):
+            if not isinstance(v, bool):
+                raise ValueError(f"{name} {v!r}: a bool")
+        return super().__new__(cls, drive_factor, drive_hold, brake, steer_hold,
+                               steer_rate_factor)
+
+    @property
+    def brake_loss(self):
+        return any(b < 1.0 for b in self.brake_factor)
+
+    @property
+    def drive_loss(self):
+        return self.drive_factor < 1.0
+
+    @property
+    def steer_fault(self):
+        return self.steer_hold or self.steer_rate_factor < 1.0
+
+
+def _factor(name, v, low):
+    """`v` as a float in [low, 1] (low None: (0, 1]), or a ValueError naming the field."""
+    if isinstance(v, (bool, str, bytes)):
+        raise ValueError(f"{name} {v!r}: a number")
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} {v!r}: a number") from None
+    ok = math.isfinite(v) and v <= 1.0 and (v > 0.0 if low is None else v >= low)
+    if not ok:
+        raise ValueError(f"{name} {v!r}: in {'(0' if low is None else '[0'}, 1]")
+    return v
+
+
+NO_FAULTS = ActuatorFaults()
+
 # A VESC's motor command modes, as its driver's command topics name them (vesc_driver:
 # commands/motor/<topic>): the value's unit is ERPM, duty (-1 to 1), A, A and rad.
 MOTOR_MODES = ("speed", "duty", "current", "brake", "position")
