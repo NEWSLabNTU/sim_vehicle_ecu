@@ -313,3 +313,128 @@ def test_the_batch_reports_the_scalar_cars_degraded_mode():
             assert got == d, (i, got, d)
             seen += d["esc_off"]
     assert seen > 50
+
+
+# --- scensim #196: actuator faults, per slot -----------------------------------------------------
+
+def _faulted_runs(n, steps, seed, steer=False):
+    params, kinds, runs = E.make_runs(n, steps, seed=seed, steer=steer)
+    faults, onsets = E.actuator_faults(n, steps, seed=seed)
+    held = sum(1 for row in faults for f in row if f is not None)
+    assert held > n * steps // 20                                   # the windows did land
+    firsts = [o[0] for o in onsets if o]
+    assert len(set(firsts)) > n // 2                                # at each slot's own steps
+    return params, runs, faults
+
+
+@pytest.mark.parametrize("config", ["rear_open", "front_open", "all_open_static"])
+def test_a_slot_with_actuator_faults_is_its_scalar_car(config):
+    params, runs, faults = _faulted_runs(N, STEPS, seed=21)
+    b, cars = batch_and_cars(config, params)
+    worst = E.compare(b, cars, runs, rtol=None if EXACT else 1e-12, faults=faults)
+    assert worst == 0.0 or not EXACT
+
+
+def test_a_car_that_steers_with_actuator_faults_is_its_scalar_car_within_the_trig_tolerance():
+    params, runs, faults = _faulted_runs(21, STEPS, seed=23, steer=True)
+    b, cars = batch_and_cars("rear_open", params)
+    worst = E.compare(b, cars, runs, rtol=RTOL, atol=1e-9, faults=faults)
+    assert worst < 1e-12
+
+
+@pytest.mark.parametrize("powertrain", ["ev", "ideal"])
+def test_a_loop_batch_passes_each_slot_its_faults(powertrain):
+    from sim_vehicle_ecu import component as comp
+    params, runs, faults = _faulted_runs(8, 600, seed=25, steer=True)
+    cls = comp.Ev if powertrain == "ev" else comp.Ideal
+    loop = B.LoopBatch([cls(MODEL3, p) for p in params], powertrain)
+    cars = [Ecu(Calibration.from_spec(MODEL3, {**p, "powertrain": powertrain}))
+            for p in params]
+    worst = E.compare(loop, cars, runs, rtol=None, faults=faults, state=False)
+    assert worst == 0.0
+
+
+def test_no_faults_and_all_healthy_faults_are_the_batch_without_them():
+    params, kinds, runs = E.make_runs(N, 600, seed=27, steer=True)
+    a, _ = batch_and_cars("rear_open", params)
+    b, _ = batch_and_cars("rear_open", params)
+    a.reset_batch(np.ones(N, bool))
+    b.reset_batch(np.ones(N, bool))
+    healthy = B.faults_to_batch([None] * N)
+    for reqs, sens, resets, dt in runs:
+        if resets.any():
+            a.reset_batch(resets)
+            b.reset_batch(resets)
+        cmd, sen = B.commands_to_batch("autoware", reqs), B.sensors_to_batch(sens)
+        x = a.step_batch(cmd, sen, dt)
+        y = b.step_batch(cmd, sen, dt, faults=healthy)
+        for f in ("drive", "brake", "tire_angle"):
+            assert E._bits(x[f]) == E._bits(y[f])
+
+
+def test_the_batch_reports_the_scalar_cars_actuator_degraded_mode():
+    params, runs, faults = _faulted_runs(8, 600, seed=29)
+    runs = E.channel_faults(runs, seed=29, share=0.01)
+    b, cars = batch_and_cars("rear_open", params)
+    for c in cars:
+        c.reset()
+    b.reset_batch(np.ones(8, bool))
+    seen = {}
+    keys = ("esc_off", "tc_off", "brake_loss", "drive_loss", "drive_stuck", "steer_fault")
+    for (reqs, sens, resets, dt), fk in zip(runs, faults):
+        if resets.any():
+            b.reset_batch(resets)
+            for c, r in zip(cars, resets):
+                if r:
+                    c.reset()
+        b.step_batch(B.commands_to_batch("autoware", reqs), B.sensors_to_batch(sens), dt,
+                     faults=B.faults_to_batch(fk))
+        for i, (c, q, s) in enumerate(zip(cars, reqs, sens)):
+            c.step(q, s, dt, faults=fk[i])
+            d = c.debug["degraded"]
+            got = {k: bool(b.debug[f"degraded_{k}"][i]) for k in keys}
+            got["abs_off"] = tuple(bool(b.debug[f"degraded_abs_off_{j}"][i]) for j in range(4))
+            assert got == d, (i, got, d)
+            for k in keys:
+                seen[k] = seen.get(k, 0) + d[k]
+    assert all(seen[k] > 20 for k in keys), seen
+
+
+def test_the_faults_dict_carries_each_slots_faults_and_back():
+    from sim_vehicle_ecu.signals import ActuatorFaults
+    fs = [None, ActuatorFaults(drive_factor=0.25, steer_hold=True),
+          ActuatorFaults(brake_factor=(1.0, 0.5, 0.0, 1.0), drive_hold=True,
+                         steer_rate_factor=0.3)]
+    a = B.faults_to_batch(fs)
+    assert a["drive_factor"].tolist() == [1.0, 0.25, 1.0]
+    assert a["drive_hold"].tolist() == [False, False, True]
+    assert a["brake_factor"].tolist() == [[1.0] * 4, [1.0] * 4, [1.0, 0.5, 0.0, 1.0]]
+    assert a["steer_hold"].tolist() == [False, True, False]
+    assert a["steer_rate_factor"].tolist() == [1.0, 1.0, 0.3]
+    back = B.batch_to_faults(a, 3)
+    assert back[0] == ActuatorFaults() and back[1:] == fs[1:]
+    # a key left out: no fault of that kind in any slot
+    assert B.batch_to_faults({"drive_factor": np.array([0.5, 1.0])}, 2) == [
+        ActuatorFaults(drive_factor=0.5), ActuatorFaults()]
+
+
+@pytest.mark.parametrize("key, value", [
+    ("drive_factor", [1.0, 1.5]), ("drive_factor", [np.nan, 1.0]),
+    ("brake_factor", [[1.0] * 4, [1.0, 1.0, -0.5, 1.0]]),
+    ("steer_rate_factor", [0.0, 1.0]), ("steer_rate_factor", [1.0, np.inf]),
+])
+def test_the_batch_refuses_a_fault_out_of_range_by_name(key, value):
+    b = B.load_batch("ev", MODEL3, None, [0, 1])
+    b.reset_batch(np.ones(2, bool))
+    cmd = B.commands_to_batch("autoware", [Request(), Request()])
+    sen = B.sensors_to_batch([None, None])
+    with pytest.raises(ValueError, match=key):
+        b.step_batch(cmd, sen, 1 / 240, faults={key: np.array(value)})
+    loop = B.LoopBatch([Ecu_component() for _ in range(2)], "ev")
+    with pytest.raises(ValueError, match=key):
+        loop.step_batch(cmd, sen, 1 / 240, faults={key: np.array(value)})
+
+
+def Ecu_component():
+    from sim_vehicle_ecu import component as comp
+    return comp.Ev(MODEL3)

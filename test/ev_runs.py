@@ -234,11 +234,14 @@ def _close(a, b, rtol, atol):
     return bool(np.all(np.abs(a - b) <= atol + rtol * np.abs(b)))
 
 
-def compare(batch, cars, runs, rtol=None, atol=0.0, hits=None, host=np.asarray):
+def compare(batch, cars, runs, rtol=None, atol=0.0, hits=None, host=np.asarray, faults=None,
+            state=True):
     """Step both on `runs`; every actuation (drive, brake per wheel, tire angle) and the state
     above equal: bit for bit (rtol None), else within atol + rtol |scalar|. `hits`: a dict the
     batch's branch masks are summed into, per name (slot-steps). Returns the largest deviation
-    of an actuation, relative (0.0 when bit for bit)."""
+    of an actuation, relative (0.0 when bit for bit). `faults` (scensim #196): per step, per slot
+    an ActuatorFaults or None (`actuator_faults`), the batch's as its dict; `state` False: the
+    actuations alone (a batch without the EvBatch's state, a LoopBatch)."""
     n = len(cars)
     for c in cars:
         c.reset()
@@ -250,8 +253,10 @@ def compare(batch, cars, runs, rtol=None, atol=0.0, hits=None, host=np.asarray):
             for c, r in zip(cars, resets):
                 if r:
                     c.reset()
+        fk = None if faults is None else faults[k]
+        kw = {} if fk is None else {"faults": B.faults_to_batch(fk)}
         act = B.checked_batch(batch.step_batch(B.commands_to_batch("autoware", reqs),
-                                               B.sensors_to_batch(sens), dt), n)
+                                               B.sensors_to_batch(sens), dt, **kw), n)
         got = {f: host(act[f]) for f in ("drive", "brake", "tire_angle")}
         if hits is not None:
             for name, m in batch.debug.items():
@@ -259,7 +264,7 @@ def compare(batch, cars, runs, rtol=None, atol=0.0, hits=None, host=np.asarray):
             hits["sensor_dropout"] = hits.get("sensor_dropout", 0) + sum(s is None for s in sens)
             hits["reset"] = hits.get("reset", 0) + int(resets.sum())
         for i, (c, q, s) in enumerate(zip(cars, reqs, sens)):
-            want = c.step(q, s, dt)
+            want = c.step(q, s, dt) if fk is None else c.step(q, s, dt, faults=fk[i])
             g = (got["drive"][i], got["brake"][i], got["tire_angle"][i])
             w = (want.drive, want.brake, want.tire_angle)
             if rtol is None:
@@ -270,6 +275,8 @@ def compare(batch, cars, runs, rtol=None, atol=0.0, hits=None, host=np.asarray):
                     d = np.abs(np.asarray(a, float) - np.asarray(b, float))
                     worst = max(worst, float(np.max(d / np.maximum(np.abs(b), 1.0))))
             assert ok, (k, i, "actuation", g, w)
+            if not state:
+                continue
             sb, sc = batch_state(batch, i, host), ecu_state(c)
             for key, val in sc.items():
                 bv = sb[key]
@@ -330,3 +337,53 @@ def channel_faults(runs, seed=0, share=0.004, length=(5, 60)):
             faulted.append(s)
         out.append((reqs, faulted, resets, dt))
     return out
+
+
+ACTUATOR_KINDS = ("drive_loss", "drive_stuck", "brake_loss", "steer_stuck", "steer_assist_loss",
+                  "two")
+
+
+def actuator_faults(n, steps, seed=0, share=0.006, length=(5, 80)):
+    """Per step, per slot, the scensim #196 ActuatorFaults in force (None: none): per slot,
+    windows of one kind (or two at once), each with its own factors, starting and ending at the
+    slot's own steps. Returns (faults, onsets): onsets per slot, the steps its windows start."""
+    from sim_vehicle_ecu.signals import ActuatorFaults
+    rng = np.random.default_rng(seed)
+    left, now = [0] * n, [None] * n
+    onsets = [[] for _ in range(n)]
+    out = []
+
+    def one(kind):
+        if kind == "drive_loss":
+            return {"drive_factor": float(rng.uniform(0.0, 0.9))}
+        if kind == "drive_stuck":
+            return {"drive_hold": True}
+        if kind == "brake_loss":
+            f = [1.0] * 4
+            for w in rng.choice(4, int(rng.integers(1, 5)), replace=False):
+                f[int(w)] = float(rng.uniform(0.0, 0.9))
+            return {"brake_factor": tuple(f)}
+        if kind == "steer_stuck":
+            return {"steer_hold": True}
+        return {"steer_rate_factor": float(rng.uniform(0.1, 0.9))}
+
+    for k in range(steps):
+        row = []
+        for i in range(n):
+            if left[i] == 0 and rng.random() < share:
+                left[i] = int(rng.integers(*length))
+                kind = ACTUATOR_KINDS[int(rng.integers(len(ACTUATOR_KINDS)))]
+                if kind == "two":
+                    a, b = rng.choice(5, 2, replace=False)
+                    kw = {**one(ACTUATOR_KINDS[int(a)]), **one(ACTUATOR_KINDS[int(b)])}
+                else:
+                    kw = one(kind)
+                now[i] = ActuatorFaults(**kw)
+                onsets[i].append(k)
+            if left[i]:
+                row.append(now[i])
+                left[i] -= 1
+            else:
+                row.append(None)
+        out.append(row)
+    return out, onsets
