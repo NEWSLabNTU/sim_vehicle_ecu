@@ -39,11 +39,16 @@ def test_per_slot_seeds_are_what_single_cars_get():
     assert a[0] == LagScalar({}, {"noise": 0.05}, 5).step(VescCommand(), None, DT).tire_angle
 
 
-def test_loopbatch_of_ideal_equals_n_ideal_cars_and_is_flagged():
-    """`ideal` has no batched form (`ev` has: test_ev_batch.py)."""
+class IdealScalarOnly(comp.Ideal):
+    """`ideal` without its batched form (test_ideal_batch.py has that): a scalar component."""
+
+    batch = None
+
+
+def test_loopbatch_of_a_scalar_component_equals_n_cars_and_is_flagged():
     seeds = [1, 2, 3, 4]
-    b = B.load_batch("ideal", MODEL3, None, seeds)
-    assert isinstance(b, B.LoopBatch) and not b.vectorised and b.loop_of == "ideal"
+    b = B.load_batch(IdealScalarOnly, MODEL3, None, seeds)
+    assert isinstance(b, B.LoopBatch) and not b.vectorised and b.loop_of == "IdealScalarOnly"
     rng = np.random.default_rng(4)
     runs = []
     for k in range(240):
@@ -56,7 +61,8 @@ def test_loopbatch_of_ideal_equals_n_ideal_cars_and_is_flagged():
         runs.append((cmds, sens, rng.random(4) < 0.02))
     run_both(b, [comp.load("ideal", MODEL3, None, s) for s in seeds], 0, kind="autoware",
              truth=(), runs=runs)
-    with pytest.raises(B.BatchError, match=r"ideal: has no batched form \(it runs as LoopBatch"):
+    with pytest.raises(B.BatchError,
+                       match=r"IdealScalarOnly: has no batched form \(it runs as LoopBatch"):
         B.require_vectorised(b)
     assert B.require_vectorised(B.load_batch(Lag, {}, {}, [1])) is not None
 

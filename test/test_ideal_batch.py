@@ -110,7 +110,8 @@ def test_torch_equals_numpy_bit_for_bit(device):
         c, s = B.commands_to_batch("autoware", reqs), B.sensors_to_batch(sens)
         f = B.faults_to_batch(faults[k])
         x = B.checked_batch(a.step_batch(c, s, dt, faults=f), n)
-        y = B.checked_batch(t.step_batch(_to(c, device), _to(s, device), dt, faults=_to(f, device)), n)
+        y = B.checked_batch(t.step_batch(_to(c, device), _to(s, device), dt,
+                                         faults=_to(f, device)), n)
         for name in ("drive", "brake", "tire_angle"):
             assert (np.asarray(x[name]).tobytes()
                     == y[name].detach().cpu().numpy().tobytes()), (k, name)
