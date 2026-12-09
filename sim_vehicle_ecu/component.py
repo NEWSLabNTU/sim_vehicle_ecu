@@ -42,6 +42,7 @@ from importlib import metadata
 from .calibration import Calibration
 from .ecu import Ecu
 from .ev_batch import EvBatch
+from .ideal_batch import IdealBatch
 from .signals import Request
 
 GROUP = "scensim.vehicle_components"
@@ -115,7 +116,11 @@ class EcuComponent:
 
 
 class Ideal(EcuComponent):
+    """`batch` is the vectorised form `load_batch("ideal", ...)` builds
+    (sim_vehicle_ecu.ideal_batch), equal to the scalar slot by slot (test/test_ideal_batch.py)."""
+
     powertrain = "ideal"
+    batch = IdealBatch
 
 
 class Ev(EcuComponent):

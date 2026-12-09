@@ -211,28 +211,30 @@ class EvBatch:
     truth = ()
     array_api = ("numpy", "torch")
     per_slot_params = True
+    powertrain = "ev"
+    structural = STRUCTURAL
+    fields = FIELDS
 
     def __init__(self, vehicle, params, seeds, xp=None):
         self.xp = xp = xp if xp is not None else xpmod.namespace("numpy")
         n = self.n = len(seeds)
         self.seeds = list(seeds)
-        self.cals = cals = _calibrations(vehicle, params or {}, n)
+        self.cals = cals = _calibrations(vehicle, params or {}, n, self.powertrain,
+                                         self.structural)
         from .batch import BatchError
         for k, c in enumerate(cals):
             if not abs(c.max_steer_angle) <= SIN_COS_LIMIT:
-                raise BatchError(f"ev: slot {k}: max_steer_angle {c.max_steer_angle} rad is past "
+                raise BatchError(f"{self.powertrain}: slot {k}: max_steer_angle "
+                                 f"{c.max_steer_angle} rad is past "
                                  f"{SIN_COS_LIMIT}, where xp.sin_cos (the batch's sine and cosine "
                                  "of the tire angle) stops being accurate; run the scalar form")
         c0 = cals[0]
-        pt = EvPowertrain(c0)
-        self.front_share = pt.front_share
-        self.drive_share = pt.drive_share
-        self.driven = pt.driven
+        self._shape(c0)
         self.locked, self.lsd = c0.diff_type == "locked", c0.diff_type == "lsd"
         self.dynamic_split = c0.brake_distribution == "dynamic_axle_load"
         p = {}
         base = Calibration()
-        for f in FIELDS:
+        for f in self.fields:
             vals = [getattr(c, f) for c in cals]
             if isinstance(getattr(base, f), bool):   # a switch, however the override spells it
                 p[f] = xp.asarray([bool(v) for v in vals], xp.bool)
@@ -255,6 +257,13 @@ class EvBatch:
         self._no_faults = None
         self._fresh()
 
+    def _shape(self, c0):
+        """The powertrain's structure, one for every slot (EvPowertrain's)."""
+        pt = EvPowertrain(c0)
+        self.front_share = pt.front_share
+        self.drive_share = pt.drive_share
+        self.driven = pt.driven
+
     # --- state ------------------------------------------------------------------------------
 
     def _fresh(self):
@@ -263,7 +272,7 @@ class EvBatch:
         f = lambda: xp.zeros(n, xp.bool)       # noqa: E731
         one = lambda: xp.ones(n)               # noqa: E731
         self.tire_angle = z()
-        self.has_last, self.last_braking = f(), f()
+        self.has_last, self.last_braking, self.last_driving = f(), f(), f()
         self.speed, self.started, self.sideslip = z(), f(), z()
         self.friction = xp.copy(self.p["tire_friction"])
         self.esc_brake = [z() for _ in range(4)]
@@ -468,8 +477,7 @@ class EvBatch:
         abs_active = ((self.abs_f[0] < 1.0) | (self.abs_f[1] < 1.0) | (self.abs_f[2] < 1.0)
                       | (self.abs_f[3] < 1.0))
         hl = self.has_last
-        a_braking = hl & (self.last_braking | (self.motor_torque < 0))
-        a_driving = hl & (self.motor_torque > 0)
+        a_braking, a_driving = self._activity(hl)
         a_abs = hl & abs_active
         a_tc = hl & (self.tc_f < 1.0)
 
@@ -612,7 +620,10 @@ class EvBatch:
         dbg.update(esc_oversteer=acting & oversteer, esc_understeer=acting & ~oversteer,
                    esc_sideslip=esc_on & wide, esc_cut=self.motor_factor < 1.0)
 
-        # 5. the powertrain (powertrain.EvPowertrain.torques)
+        # 5. the powertrain
+        if self.powertrain == "ideal":
+            return self._ideal(gear, acc, vel, v, d, df, dh, bf)
+        # (powertrain.EvPowertrain.torques)
         ratio = p["gear_ratio"]
         direction = xp.where(gear == GEAR_REVERSE, -1.0, 1.0)
         spins_w = [x for x, dr in zip(w, self.driven) if dr]
@@ -733,6 +744,11 @@ class EvBatch:
         for i in range(4):
             out_d[:, i], out_b[:, i] = drive[i], brake[i]
         return {"drive": out_d, "brake": out_b, "tire_angle": xp.copy(d)}
+
+    def _activity(self, hl):
+        """(braking, driving) last step (Ecu._activity): the motor's torque, < 0 regen."""
+        return (hl & (self.last_braking | (self.motor_torque < 0)),
+                hl & (self.motor_torque > 0))
 
     def _regen_share(self, brake, decel):
         xp, s = self.xp, self.front_share
@@ -873,8 +889,9 @@ class EvBatch:
 
 
 # the attributes reset_batch takes from a fresh state where its mask is set
-_STATE = ("tire_angle", "has_last", "last_braking", "speed", "started", "sideslip", "friction",
-          "motor_factor", "motor_torque", "tc_f", "rsc_f", "axle_mu", "axle_known",
+_STATE = ("tire_angle", "has_last", "last_braking", "last_driving", "speed", "started",
+          "sideslip", "friction", "motor_factor", "motor_torque", "tc_f", "rsc_f", "axle_mu",
+          "axle_known",
           "mu_measured", "mu_known", "slip_event", "regen_capped", "regen_excess",
           "spins_known", "last_slower", "slower_known", "since_spin", "abs_event",
           "held_acc", "held_on")
@@ -882,9 +899,10 @@ _STATE = ("tire_angle", "has_last", "last_braking", "speed", "started", "sidesli
 _LISTS = ("esc_brake", "pressure", "abs_f", "last_spins", "wind")
 
 
-def _calibrations(vehicle, params, n):
+def _calibrations(vehicle, params, n, powertrain="ev", structural=STRUCTURAL):
     """One Calibration per slot from `params` (values: one for all, or arrays [N] per slot), each
-    as `ev`'s scalar component makes it; refused when its structure differs between slots."""
+    as the `powertrain`'s scalar component makes it; refused when its structure (`structural`)
+    differs between slots."""
     from .batch import BatchError
 
     def at(v, i):
@@ -896,17 +914,18 @@ def _calibrations(vehicle, params, n):
     cache, out = {}, []
     for i in range(n):
         over = {k: at(v, i) for k, v in params.items()}
-        over["powertrain"] = "ev"
+        over["powertrain"] = powertrain
         key = repr(sorted(over.items()))
         c = cache.get(key)
         if c is None:
             c = cache[key] = Calibration.from_spec(vehicle, over)
-            EvPowertrain(c)   # its checks, as the scalar's
+            if powertrain == "ev":
+                EvPowertrain(c)   # its checks, as the scalar's
         out.append(c)
-    for f in STRUCTURAL:
+    for f in structural:
         vals = {getattr(c, f) for c in out}
         if len(vals) > 1:
-            raise BatchError(f"ev: calibration field {f!r} differs between slots "
+            raise BatchError(f"{powertrain}: calibration field {f!r} differs between slots "
                              f"({sorted(map(str, vals))}); it shapes the powertrain, one value "
                              "for every slot")
     return out

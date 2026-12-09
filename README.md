@@ -207,8 +207,8 @@ shared dict as N equal slots (bools as bool, ints as int64, other numbers as flo
 does not is refused per-slot params by name. Only numbers and bools vary per slot.
 
 A component with a batched form declares `batch = <class>` (built as `cls(vehicle, params,
-seeds)`), and `batch.ScalarOf` gives its scalar form from it, so the two are one code. `ev` has
-one (below). Every other component, `ideal` and `fmu` included, runs as `LoopBatch`: N
+seeds)`), and `batch.ScalarOf` gives its scalar form from it, so the two are one code. `ev` and
+`ideal` have one (below). Every other component, `fmu` included, runs as `LoopBatch`: N
 instances, each stepped by `step`. That is correct, but it is one Python step per slot, and
 `vectorised = False`, so `require_vectorised` refuses it by name. numpy is imported by `batch`
 only.
@@ -253,6 +253,21 @@ the scalar car per slot alongside, and compares every actuation and the state be
 - **Speed** (`python3 test/bench_batch.py`): the scalar Ecu costs 27-40 us a slot (0.4-0.6 ms a
   step at N = 16, ~30-40 ms at 1024); EvBatch at N = 1024 takes ~0.8-1.0 ms a step on numpy and
   ~4.7 ms on CUDA (flat in N: one kernel per operation, launch-bound).
+
+### `ideal` batched: IdealBatch
+
+`load_batch("ideal", ...)` builds `sim_vehicle_ecu.ideal_batch.IdealBatch`, which is EvBatch
+with the `ideal` powertrain. The steering, the estimates and the ESC are EvBatch's, all four
+wheels driven, as the estimator sees them under `ideal`. Only the powertrain step is its own:
+`IdealPowertrain.torques` over arrays. The feedforward, the hold and the brake split are written
+in the scalar's order, the ESC's request is not acted on, and the actuator faults are applied as
+`Ecu` hands them over. Of the powertrain's shape, only `brake_distribution` shapes `ideal`.
+`test/test_ideal_batch.py` holds it to the scalar car under the same rules as `ev`:
+- bit for bit on numpy while the car does not steer, and within the trig tolerance when it does;
+- across resets, sensor dropouts, a changing step length, per-slot numbers and actuator faults;
+- torch equal to numpy bit for bit.
+
+At N = 1024 a step takes about 0.5 ms on numpy, against about 21 ms as a LoopBatch (shared host).
 
 ## Develop
 
